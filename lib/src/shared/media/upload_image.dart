@@ -41,6 +41,27 @@ import 'package:image/image.dart' as img;
 /// 调用都提示「图片处理失败」并中止上传。上一版是「压不动就原样传原图」，那时候
 /// 压缩只是省流量；现在格式是**设备解码器的硬要求**，传一张 Progressive 或者超框
 /// 的图上去，花盆下载完显示不出来，手机上却一切正常——比当场报错难查得多。
+///
+/// ⚠️ **两条解码路**（2026-11-30：iOS 新增纪念日选图提示「图片处理失败」，Android
+/// 正常）：先走上面的 `dart:ui`；它给不出可靠的 8 位 sRGB 像素时，改用
+/// `package:image` 纯 Dart 解码（[encodeWithDart]），出图规则完全一样。
+///
+/// - iOS 上 Flutter 默认开广色域（Info.plist 没写 `FLTEnableWideGamut` 即为开），
+///   iPhone 拍的照片是 Display P3，选图器转成 JPEG 时保留 P3 色彩配置，引擎把它
+///   解成 10 位扩展 sRGB 的纹理，之后的缩放、读回 RGBA 都走这种格式；Android
+///   不开广色域，照片解出来就是普通 8 位 RGBA，所以只有 iOS 出问题。服务器上没法
+///   真机确认具体断在解码、缩放还是读回，于是按结果分流：解出来 `colorSpace` 不是
+///   sRGB 的一律不读回（上游有过 iPhone 照片读回后颜色错乱的问题），读不到像素、
+///   像素长度和宽高对不上、或者任何一步抛错，也都改走 Dart 解码，不直接判失败。
+/// - Dart 解码不读 ICC：P3 的数值按 sRGB 理解，颜色比原图略淡，对设备那块小屏可以
+///   接受。它要把整张原图铺开再缩，比 `dart:ui` 慢、占内存多（后台 isolate 里跑，
+///   页面上有进度圈），所以只当退路，不当主路。EXIF 方向照样摆正（JPEG 解码时
+///   自带，其余格式 `bakeOrientation`），与 `dart:ui` 一致。
+/// - 不让选图器先缩图（`pickImage` 的 `maxWidth` / `maxHeight`）：现用的
+///   image_picker_ios 0.8.13+6 早于上游「修复 iOS 缩放 10 位图片」（0.8.13+8），
+///   iPhone 照片正是 10 位，开了反而可能在选图器那一步出问题。
+/// - 每次处理在联调日志里留一行「图片处理 ✓ / ↻ / ✗」（[prepare] 的 `log`），
+///   写明原图格式、大小、走的哪条路和失败原因，iOS 再出问题看这一行即可。
 abstract final class UploadImage {
   /// 宽度上限，就是设备屏幕的宽。
   static const maxWidth = 320;
@@ -59,52 +80,125 @@ abstract final class UploadImage {
 
   /// 把 [sourcePath] 处理成可以上传的文件，返回处理后的路径。
   ///
-  /// 返回 null 表示**没能做出一张合格的图**（解码失败、编码失败、或者降到最低
-  /// 质量仍然超过 [maxBytes]）。调用方必须中止上传并告诉用户，不要退回原图。
+  /// 返回 null 表示**没能做出一张合格的图**（两条解码路都没解开、编码失败、或者
+  /// 降到最低质量仍然超过 [maxBytes]）。调用方必须中止上传并告诉用户，不要退回原图。
   ///
   /// 原图就算已经够小也照样重编一遍：选图器交上来的那张是什么采样、是不是
   /// Progressive，App 这边看不出来，只有经过自己的编码器才能保证 Baseline +
   /// 4:2:0。重编一张 320 × 240 的图只有几毫秒。
-  static Future<String?> prepare(String sourcePath) async {
+  ///
+  /// [log] 收联调日志行（页面传 `FlowerpotState.logNote`），成功、改走 Dart 解码、
+  /// 失败各一行；同样的内容也打到控制台。
+  static Future<String?> prepare(
+    String sourcePath, {
+    void Function(String line)? log,
+  }) async {
+    void note(String line) {
+      DebugLogGate.log('[upload] $line');
+      log?.call(line);
+    }
+
+    final Uint8List bytes;
     try {
-      final bytes = await File(sourcePath).readAsBytes();
+      bytes = await File(sourcePath).readAsBytes();
+    } catch (error) {
+      note('图片处理 ✗ 读不到选中的图片：$error');
+      return null;
+    }
+    final source = _describe(bytes);
+
+    _Encoded? result;
+    String route;
+    try {
+      final (pixels, sourceSize) = await _decodeNative(bytes);
+      final encoded = await compute(_encodeJpeg, pixels);
+      if (encoded == null) {
+        throw _NativeUnavailable(
+          '$sourceSize 编码后仍超过 ${maxBytes ~/ 1024} KB',
+        );
+      }
+      result = encoded;
+      route = '系统解码 $sourceSize';
+    } catch (error) {
+      final reason = error is _NativeUnavailable ? error.reason : '$error';
+      note('图片处理 ↻ $source 系统解码不可用（$reason），改用 Dart 解码');
+      try {
+        result = await compute(encodeWithDart, bytes);
+      } catch (dartError) {
+        note('图片处理 ✗ $source Dart 解码出错：$dartError');
+        return null;
+      }
+      route = 'Dart 解码';
+    }
+    if (result == null) {
+      note(
+        '图片处理 ✗ $source Dart 解码也没做出合格的图'
+        '（解不开，或压不到 ${maxBytes ~/ 1024} KB 以内）',
+      );
+      return null;
+    }
+    try {
+      final path = await _write(result.bytes, sourcePath);
+      note(
+        '图片处理 ✓ $source $route → '
+        '${result.width}×${result.height} · ${_size(result.bytes.length)}',
+      );
+      return path;
+    } catch (error) {
+      note('图片处理 ✗ 写临时文件失败：$error');
+      return null;
+    }
+  }
+
+  /// `dart:ui` 那条路：按目标尺寸解码，读回 8 位 RGBA，连同原图尺寸（日志用）一起
+  /// 返回。给不出**可靠的 8 位 sRGB 像素**就抛 [_NativeUnavailable]，由 [prepare]
+  /// 改走 [encodeWithDart]。
+  static Future<((Uint8List, int, int), String)> _decodeNative(
+    Uint8List bytes,
+  ) async {
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
       // 缓冲区不手动 dispose：`ImageDescriptor` 拿着它，Flutter 自己的
       // `PaintingBinding.instantiateImageCodecWithSize` 也是只放 descriptor。
       final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-      final descriptor = await ui.ImageDescriptor.encoded(buffer);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final sourceSize = '${descriptor.width}×${descriptor.height}';
       final (targetWidth, targetHeight) = targetSize(
         descriptor.width,
         descriptor.height,
       );
-
-      final codec = await descriptor.instantiateCodec(
+      codec = await descriptor.instantiateCodec(
         targetWidth: targetWidth,
         targetHeight: targetHeight,
       );
-      final frame = await codec.getNextFrame();
-      final image = frame.image;
+      image = (await codec.getNextFrame()).image;
+      // iOS 广色域：P3 照片解成扩展 sRGB，读回 8 位 RGBA 不可靠，交给 Dart 解码。
+      if (image.colorSpace != ui.ColorSpace.sRGB) {
+        throw _NativeUnavailable('$sourceSize 广色域 ${image.colorSpace.name}');
+      }
       // Skia 有时会给出比请求值大一点的尺寸（按整数倍采样），按它实际给的算，
       // 否则 RGBA 的字节数和宽高对不上，编出来是一张斜的图。超出框的那点差额由
       // [_encodeJpeg] 再收一次——320 × 240 是设备的硬框，不能「大一点点」。
       final decodedWidth = image.width;
       final decodedHeight = image.height;
       final raw = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-      image.dispose();
-      codec.dispose();
-      descriptor.dispose();
-      if (raw == null) return null;
-
+      if (raw == null) {
+        throw _NativeUnavailable('$sourceSize 读不回像素');
+      }
+      if (raw.lengthInBytes != decodedWidth * decodedHeight * 4) {
+        throw _NativeUnavailable(
+          '$sourceSize 读回 ${raw.lengthInBytes} 字节，'
+          '与 $decodedWidth×$decodedHeight 对不上',
+        );
+      }
       final rgba = raw.buffer.asUint8List(raw.offsetInBytes, raw.lengthInBytes);
-      final encoded = await compute(_encodeJpeg, (
-        rgba,
-        decodedWidth,
-        decodedHeight,
-      ));
-      if (encoded == null || encoded.isEmpty) return null;
-      return _write(encoded, sourcePath);
-    } catch (error) {
-      DebugLogGate.log('[upload] 图片处理失败，本次不上传：$error');
-      return null;
+      return ((rgba, decodedWidth, decodedHeight), sourceSize);
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+      descriptor?.dispose();
     }
   }
 
@@ -144,20 +238,50 @@ abstract final class UploadImage {
   /// 给 2 只是别让它变成一张非法的空图。
   static int _even(int value) => value <= 2 ? 2 : value & ~1;
 
-  /// 后台 isolate 里跑：RGBA → Baseline 4:2:0 JPEG，超过 [maxBytes] 就降一档
-  /// 质量重编；最低一档还超就返回 null（宁可不传，也不给设备一张它显示不了的图）。
-  static Uint8List? _encodeJpeg((Uint8List, int, int) job) {
+  /// 后台 isolate 里跑：`dart:ui` 读回的 RGBA → Baseline 4:2:0 JPEG，见 [_fitAndEncode]。
+  static _Encoded? _encodeJpeg((Uint8List, int, int) job) {
     final (rgba, width, height) = job;
-    var image = img.Image.fromBytes(
+    final image = img.Image.fromBytes(
       width: width,
       height: height,
       bytes: rgba.buffer,
       bytesOffset: rgba.offsetInBytes,
       numChannels: 4,
     );
-    // Skia 给大了的那点差额在这里收掉：解码尺寸没超框时这一步不会执行。
-    final (fitWidth, fitHeight) = targetSize(width, height);
-    if (fitWidth != width || fitHeight != height) {
+    return _fitAndEncode(image);
+  }
+
+  /// 退路：整张交给 `package:image` 纯 Dart 解码，再按同一套规则出图（后台 isolate
+  /// 里跑）。解不开（例如 HEIF，选图器一般已经转成 JPEG）返回 null。
+  ///
+  /// 只解第一帧（动图不铺满所有帧）；EXIF 方向先摆正再算框，竖拍的照片才是竖图；
+  /// 16 位 PNG 之类先转成 8 位再编码。
+  ///
+  /// 返回类型写全而不用 [_Encoded]，免得公开方法签名里出现私有类型。
+  @visibleForTesting
+  static ({Uint8List bytes, int width, int height})? encodeWithDart(
+    Uint8List bytes,
+  ) {
+    final decoded = img.decodeImage(bytes, frame: 0);
+    if (decoded == null) return null;
+    final ifd = decoded.exif.imageIfd;
+    var image = ifd.hasOrientation && ifd.orientation != 1
+        ? img.bakeOrientation(decoded)
+        : decoded;
+    if (image.format != img.Format.uint8) {
+      image = image.convert(format: img.Format.uint8);
+    }
+    return _fitAndEncode(image);
+  }
+
+  /// 缩进框（[targetSize]，已在框内的只取偶）后编成 Baseline 4:2:0 JPEG，超过
+  /// [maxBytes] 就降一档质量重编；最低一档还超就返回 null（宁可不传，也不给设备
+  /// 一张它显示不了的图）。
+  static _Encoded? _fitAndEncode(img.Image source) {
+    var image = source;
+    // `dart:ui` 给大了的那点差额、Dart 解码的整张原图都在这里收进框。
+    final (fitWidth, fitHeight) = targetSize(image.width, image.height);
+    if (fitWidth != image.width || fitHeight != image.height) {
       image = img.copyResize(
         image,
         width: fitWidth,
@@ -165,12 +289,18 @@ abstract final class UploadImage {
         interpolation: img.Interpolation.average,
       );
     }
+    // 成品只留像素：EXIF（方向已经摆正）和 ICC 不写进去，段结构和 `dart:ui` 那条路
+    // 编出来的一样，只有 JFIF 头，免得设备解码器碰上它没见过的 APP 段。
+    image
+      ..exif = img.ExifData()
+      ..iccProfile = null;
     var encoded = _encodeBaseline(image, _qualitySteps.first);
     for (final quality in _qualitySteps.skip(1)) {
       if (encoded.length <= maxBytes) break;
       encoded = _encodeBaseline(image, quality);
     }
-    return encoded.length <= maxBytes ? encoded : null;
+    if (encoded.length > maxBytes) return null;
+    return (bytes: encoded, width: image.width, height: image.height);
   }
 
   /// Baseline（`SOF0`）+ 4:2:0 的 JPEG。`chroma` 不传就是 4:4:4，设备不收。
@@ -197,4 +327,45 @@ abstract final class UploadImage {
     await file.writeAsBytes(bytes, flush: true);
     return file.path;
   }
+
+  /// 日志里的原图说明：按文件头认格式，加上大小，例如「JPEG 2.3 MB」。
+  static String _describe(Uint8List bytes) =>
+      '${_formatOf(bytes)} ${_size(bytes.length)}';
+
+  static String _formatOf(Uint8List bytes) {
+    bool at(int offset, List<int> magic) {
+      if (bytes.length < offset + magic.length) return false;
+      for (var i = 0; i < magic.length; i++) {
+        if (bytes[offset + i] != magic[i]) return false;
+      }
+      return true;
+    }
+
+    if (at(0, const [0xFF, 0xD8])) return 'JPEG';
+    if (at(0, const [0x89, 0x50, 0x4E, 0x47])) return 'PNG';
+    if (at(0, const [0x47, 0x49, 0x46])) return 'GIF';
+    if (at(0, const [0x52, 0x49, 0x46, 0x46]) &&
+        at(8, const [0x57, 0x45, 0x42, 0x50])) {
+      return 'WebP';
+    }
+    if (at(4, const [0x66, 0x74, 0x79, 0x70])) return 'HEIF';
+    return '未知格式';
+  }
+
+  static String _size(int bytes) => bytes >= 1024 * 1024
+      ? '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB'
+      : '${(bytes / 1024).ceil()} KB';
+}
+
+/// 压好的一张图：JPEG 字节与成品宽高。
+typedef _Encoded = ({Uint8List bytes, int width, int height});
+
+/// `dart:ui` 那条路给不出可靠像素，[UploadImage.prepare] 据此改走 Dart 解码。
+class _NativeUnavailable implements Exception {
+  const _NativeUnavailable(this.reason);
+
+  final String reason;
+
+  @override
+  String toString() => reason;
 }

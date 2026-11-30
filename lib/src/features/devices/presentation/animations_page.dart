@@ -193,7 +193,7 @@ class _AnimationsPageState extends State<AnimationsPage>
     final result = await _run(() async {
       // 花盆那块屏幕只有 320 × 240：压到框以内、Baseline 4:2:0、500 KB 以内再传，
       // 见 [UploadImage]。压不出合格的图就不传——设备下载完也显示不了（固件 1.0.12）。
-      final path = await UploadImage.prepare(file.path);
+      final path = await UploadImage.prepare(file.path, log: state.logNote);
       if (path == null) {
         return const ActionResult(false, '图片处理失败，换一张图片再试');
       }

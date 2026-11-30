@@ -195,10 +195,12 @@ class _MemorialEditPageState extends State<MemorialEditPage>
     if (file == null || !mounted) return;
     // 纪念日图片和定制动画一样进花盆屏幕：选完就压到 320 × 240 的框以内、
     // Baseline 4:2:0、500 KB 以内，见 [UploadImage]。压在这里而不是保存时，
-    // 预览看到的就是真正会传上去的那张。
+    // 预览看到的就是真正会传上去的那张。处理结果（走了哪条解码路、失败原因）
+    // 记进联调日志。
+    final state = FlowerpotScope.of(context);
     final path = await withBlockingProgress(
       context,
-      () => UploadImage.prepare(file.path),
+      () => UploadImage.prepare(file.path, log: state.logNote),
     );
     if (!mounted) return;
     // null = 没做出一张设备能显示的图（也可能是页面已经被弹走）。不退回原图：
