@@ -263,6 +263,40 @@ void main() {
     }
   }
 
+  for (final (charging, label) in <(String, String)>[
+    ('charging', '充电中'),
+    ('full', '已充满'),
+  ]) {
+    testWidgets('离线不显示充电状态（DP117=$charging），电量保留，重新上线恢复', (tester) async {
+      final repository = await _pumpMowerHome(tester, {
+        13: 80,
+        117: charging,
+      });
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('$label 80%', findRichText: true), findsOneWidget);
+
+      repository.pushDeviceUpdate(
+        DeviceUpdate.changed(_mower().copyWith(online: false)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('电量 80%'), findsOneWidget);
+      expect(find.textContaining(label, findRichText: true), findsNothing);
+      expect(find.byKey(const Key('mower-charging-bolt')), findsNothing);
+
+      repository.pushDeviceUpdate(DeviceUpdate.changed(_mower()));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('$label 80%', findRichText: true), findsOneWidget);
+      expect(
+        find.byKey(const Key('mower-charging-bolt')),
+        charging == 'charging' ? findsOneWidget : findsNothing,
+      );
+      MowerDevice.instance.resetForTest();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('DP117未上报或非法时不编造文案，异常回报保留最后有效充电状态', (tester) async {
     final repository = await _pumpMowerHome(tester, {13: 100});
     await tester.pumpAndSettle();

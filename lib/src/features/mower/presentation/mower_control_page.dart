@@ -239,9 +239,11 @@ class _MowerControlPageState extends State<MowerControlPage> {
   }
 
   /// 电量环的视觉态：充电动效看DP117及电量，其余按DP13分档；文字单独读取DP117。
+  /// 离线不显示充电态（2026-12-01 产品），按电量分档。
   MowerPowerState get _tone {
     if (!_device.hasBatteryReport) return MowerPowerState.idle;
-    if (_device.battery < 100 &&
+    if (_device.online &&
+        _device.battery < 100 &&
         _device.charging == MowerChargingStatus.charging) {
       return MowerPowerState.charging;
     }
@@ -474,7 +476,8 @@ class _MowerControlPageState extends State<MowerControlPage> {
                   child: MowerStatusCard(
                     tone: _tone,
                     percent: _device.hasBatteryReport ? _device.battery : null,
-                    chargingLabel: _device.chargingLabel,
+                    // 离线隐藏充电状态（充电中 / 已充满），电量照常显示（2026-12-01 产品）。
+                    chargingLabel: _device.online ? _device.chargingLabel : null,
                     // 2026-12-01 产品：离线优先显示「离线」，与设备列表胶囊一致；
                     // 在线才按 DP 显示（DP113 已关机，否则 DP5 工作状态）。
                     statusLabel: !_device.online
