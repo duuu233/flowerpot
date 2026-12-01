@@ -268,6 +268,33 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('连点两下只打开一个割草机页面（叠开两套会让下面那套不再刷新）', (tester) async {
+    var opened = 0;
+    await _pumpDeviceList(
+      tester,
+      const Size(375, 812),
+      withRoutes: true,
+      devices: <SmartPlanterDevice>[
+        _device(
+          id: 'mower-01',
+          name: '割草机',
+          online: true,
+          productId: MowerDp.productId,
+        ),
+      ],
+      onMowerArguments: (_) => opened++,
+    );
+    final item = find.byKey(const Key('device-list-item-mower-01'));
+    await tester.tap(item);
+    // 第一下已经压上新页面（还没画出来），第二下仍落在列表这一行上。
+    await tester.tap(item, warnIfMissed: false);
+    await tester.pumpAndSettle();
+
+    expect(opened, 1);
+    expect(find.text('mower-home-target'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   for (final online in [false, true]) {
     testWidgets('列表在线值只认涂鸦：DP113 true，SDK online=$online', (tester) async {
       final state = await _pumpDeviceList(

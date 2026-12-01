@@ -278,6 +278,10 @@ class MowerDevice extends ChangeNotifier {
     _releaseLive();
   }
 
+  /// 当前是不是由 [owner] 绑着。割草机页面回到最上层时用它判断要不要重绑
+  /// （上面叠着的另一套割草机页面退出时会把绑定一起解掉，2026-12-01）。
+  bool isBoundTo(Object owner) => identical(owner, _owner);
+
   /// 设备在线状态从 true 变 false：立刻降级连蓝牙（不受 [autoReconnectEvery] 节流）。
   /// 已关机（DP113）的那次离线是预期的：不降级、不报掉线（协议 V2.5 §9.9）。
   void _onStateChanged() {
@@ -1395,6 +1399,95 @@ class MowerDevice extends ChangeNotifier {
       state.logMowerInteraction('读取设备信息失败 ✗ 割草机：$error');
     }
   }
+
+  /// 兜底现读覆盖的 DP：首页状态、电量、充电、按钮门禁与倒计时用到的。
+  /// DP101 计划、DP103 区域等由各自页面进页现读，不放进这里（免得每次都重解析、刷日志）。
+  static const List<int> _resyncDps = <int>[
+    MowerDp.switchGo,
+    MowerDp.mode,
+    MowerDp.status,
+    MowerDp.battery,
+    MowerDp.fault,
+    MowerDp.chargingStatus,
+    MowerDp.coverStatus,
+    MowerDp.scheduleCurrent,
+  ];
+
+  bool _resyncing = false;
+
+  /// 兜底现读（2026-12-01）：读一次涂鸦 SDK 当前设备模型（手机本地，不问设备），把漏到页面的
+  /// 实时上报补上——此前只靠推送，漏一次就停在旧值，要退出重进才变。规则同 [rereadDps]：
+  /// 读取期间到的实时上报优先，还在等下发回显的 DP 不盖回（§4.26 下发保护）。
+  /// 首页每 3 秒调一次；值没变不刷新页面，变了写一条联调日志（说明那次推送没到页面）。
+  /// 读失败不提示，下一次再读。
+  Future<void> resyncFromSdk(FlowerpotState state) async {
+    final id = _deviceId;
+    if (id == null || _watchedState == null || _resyncing) return;
+    final generation = _bindingGeneration;
+    final read = ++_snapshotSequence;
+    _resyncing = true;
+    Map<int, Object?>? snapshot;
+    try {
+      snapshot = await state.mowerDps(id);
+    } catch (_) {
+      return;
+    } finally {
+      _resyncing = false;
+    }
+    if (snapshot == null || !_isCurrent(id, generation)) return;
+    final targets = <int>[
+      for (final dp in _resyncDps)
+        if (snapshot.containsKey(dp) &&
+            !_awaitingEcho.containsKey(dp) &&
+            (_appliedDpReads[dp] ?? 0) <= read)
+          dp,
+    ];
+    if (targets.isEmpty) return;
+    final before = _resyncView();
+    _applyReported(snapshot, only: targets);
+    final after = _resyncView();
+    final filled = <String>[
+      for (final dp in targets)
+        if (before[dp] != after[dp])
+          dp == MowerDp.scheduleCurrent
+              ? 'DP$dp 当前计划已更新'
+              : 'DP$dp ${MowerDp.identifiers[dp] ?? ''}=${after[dp]}'
+                    '（页面原为 ${before[dp] ?? '未上报'}）',
+    ];
+    if (filled.isEmpty) return;
+    for (final dp in targets) {
+      _appliedDpReads[dp] = read;
+    }
+    state.logMowerInteraction(
+      '兜底 ← 割草机 SDK 设备模型有未推到页面的值，已补上：${filled.join('、')}',
+    );
+    _updateLiveNotice(state, const <int>{}, snapshot);
+    _logCurrentPlan(state);
+    notifyListeners();
+  }
+
+  /// 割草机首页下拉刷新（2026-12-01）：页面已重拉设备清单，这里再现读一次 SDK 设备模型的全部 DP，
+  /// 并刷新连接状态（蓝牙没连上就连一次，同进页）。走整包快照口径：读取期间到的实时上报优先，
+  /// 还在等下发回显的 DP 不盖回——和退出重进不同，不重置下发保护与倒计时等待。
+  Future<void> refreshFromSdk(FlowerpotState state) async {
+    if (_deviceId == null || _watchedState == null) return;
+    await Future.wait<void>(<Future<void>>[
+      _syncFromDevice(state, const <int>{}),
+      refreshLink(state, autoConnect: true),
+    ]);
+  }
+
+  /// [resyncFromSdk] 比对用：兜底那几条 DP 在页面上的当前值（没上报过的记 null）。
+  Map<int, Object?> _resyncView() => <int, Object?>{
+    MowerDp.switchGo: switchGo,
+    MowerDp.mode: mode.code,
+    MowerDp.status: status.code,
+    MowerDp.battery: hasBatteryReport ? battery : null,
+    MowerDp.fault: faultBitmap,
+    MowerDp.chargingStatus: _chargingReported ? charging.code : null,
+    MowerDp.coverStatus: coverClosed,
+    MowerDp.scheduleCurrent: currentPlan,
+  };
 
   /// 把这几条 DP 画回设备快照里的值。快照里没有的（设备从没报过）就保持现状。
   Future<void> _revertToDevice(

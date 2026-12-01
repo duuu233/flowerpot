@@ -206,9 +206,14 @@ class _MowerControlPageState extends State<MowerControlPage> {
     });
     _linkTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       if (!mounted) return;
-      unawaited(
-        _device.refreshLink(FlowerpotScope.of(context), autoConnect: true),
-      );
+      final state = FlowerpotScope.of(context);
+      unawaited(_device.refreshLink(state, autoConnect: true));
+      // 兜底现读 SDK 本地设备模型，补上漏到页面的实时上报（2026-12-01）。
+      // 首页三栏同在 IndexedStack 里，切到计划 / 设置栏也照常跑；App 在后台时不读。
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (lifecycle == null || lifecycle == AppLifecycleState.resumed) {
+        unawaited(_device.resyncFromSdk(state));
+      }
     });
     // 进页面把这一页读到的 DP 摊在日志里（对齐花盆的 logSettingsSnapshot 口径：
     // 「刚进来就要知道读了哪些 DPID、值是什么」）。
@@ -429,95 +434,120 @@ class _MowerControlPageState extends State<MowerControlPage> {
         // 太矮（连缩到 80% 都放不下）才退回可滚动的按稿子尺寸排。
         body: DeviceOnlineBody(
           deviceId: MowerDevice.instance.deviceId,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              // DP18 = 0（正常）或没报过：整条隐藏（协议 V2.3 位图口径，2026-09-23 产品）。
-              // 已关机（DP113）时这一条换成关机提示，顶掉故障文案。
-              // 没有故障时显示实时提醒（设备已抬起 / 已落地、正在脱困，2026-10-22）；
-              // 故障照旧优先，抬起超时报的 DP18 抬起故障按原规则显示并弹框。
-              final notice = _device.shutdown
-                  ? _shutdownNotice
-                  : _device.faultMessage ?? _device.liveNotice;
-              final lower = <Widget>[
-                if (notice != null) ...<Widget>[
-                  _NoticeBar(fault: notice),
+          // 下拉刷新（2026-12-01，只在割草机首页）：重拉设备清单（涂鸦云端）并现读 SDK 设备模型、
+          // 刷新连接。两种排版都放在可滚动容器里，内容不超一屏时也能下拉。
+          child: RefreshIndicator(
+            key: const Key('mower-control-refresh'),
+            color: AppColors.brandPrimary,
+            onRefresh: _pullRefresh,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                // DP18 = 0（正常）或没报过：整条隐藏（协议 V2.3 位图口径，2026-09-23 产品）。
+                // 已关机（DP113）时这一条换成关机提示，顶掉故障文案。
+                // 没有故障时显示实时提醒（设备已抬起 / 已落地、正在脱困，2026-10-22）；
+                // 故障照旧优先，抬起超时报的 DP18 抬起故障按原规则显示并弹框。
+                final notice = _device.shutdown
+                    ? _shutdownNotice
+                    : _device.faultMessage ?? _device.liveNotice;
+                final lower = <Widget>[
+                  if (notice != null) ...<Widget>[
+                    _NoticeBar(fault: notice),
+                    const SizedBox(height: 8),
+                  ],
+                  _PlanCard(
+                    schedule: _device.schedule,
+                    plan: _device.currentPlan,
+                    workEndsAt: _device.visibleWorkEndsAt,
+                    workLoading: _device.awaitingWorkPlan,
+                    now: widget.now,
+                  ),
                   const SizedBox(height: 8),
-                ],
-                _PlanCard(
-                  schedule: _device.schedule,
-                  plan: _device.currentPlan,
-                  workEndsAt: _device.visibleWorkEndsAt,
-                  workLoading: _device.awaitingWorkPlan,
-                  now: widget.now,
-                ),
-                const SizedBox(height: 8),
-                _ActionPanel(
-                  device: _device,
-                  checking: _checking,
-                  onMode: (mode) => unawaited(_sendMode(mode)),
-                  onToggleSwitch: () => unawaited(_toggleSwitch()),
-                ),
-              ];
-              final card = SizedBox(
-                width: _cardWidth,
-                child: MowerStatusCard(
-                  tone: _tone,
-                  percent: _device.hasBatteryReport ? _device.battery : null,
-                  chargingLabel: _device.chargingLabel,
-                  // 2026-12-01 产品：离线优先显示「离线」，与设备列表胶囊一致；
-                  // 在线才按 DP 显示（DP113 已关机，否则 DP5 工作状态）。
-                  statusLabel: !_device.online
-                      ? '离线'
-                      : _device.shutdown
-                      ? '已关机'
-                      : _device.status.label,
-                  wifiLinked: _device.wifiLinked,
-                  bleLinked: _device.bleLinked,
-                ),
-              );
-              final fits =
-                  constraints.hasBoundedHeight &&
-                  constraints.maxHeight >= _minFittedHeight;
-              if (!fits) {
-                return SingleChildScrollView(
+                  _ActionPanel(
+                    device: _device,
+                    checking: _checking,
+                    onMode: (mode) => unawaited(_sendMode(mode)),
+                    onToggleSwitch: () => unawaited(_toggleSwitch()),
+                  ),
+                ];
+                final card = SizedBox(
+                  width: _cardWidth,
+                  child: MowerStatusCard(
+                    tone: _tone,
+                    percent: _device.hasBatteryReport ? _device.battery : null,
+                    chargingLabel: _device.chargingLabel,
+                    // 2026-12-01 产品：离线优先显示「离线」，与设备列表胶囊一致；
+                    // 在线才按 DP 显示（DP113 已关机，否则 DP5 工作状态）。
+                    statusLabel: !_device.online
+                        ? '离线'
+                        : _device.shutdown
+                        ? '已关机'
+                        : _device.status.label,
+                    wifiLinked: _device.wifiLinked,
+                    bleLinked: _device.bleLinked,
+                  ),
+                );
+                final fits =
+                    constraints.hasBoundedHeight &&
+                    constraints.maxHeight >= _minFittedHeight;
+                if (!fits) {
+                  return SingleChildScrollView(
+                    key: const Key('mower-control-scroll-view'),
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(20, 6, 20, 14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        FittedBox(fit: BoxFit.scaleDown, child: card),
+                        const SizedBox(height: 4),
+                        ...lower,
+                      ],
+                    ),
+                  );
+                }
+                final fitted = Padding(
                   key: const Key('mower-control-scroll-view'),
                   padding: const EdgeInsets.fromLTRB(20, 6, 20, 14),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      FittedBox(fit: BoxFit.scaleDown, child: card),
+                      // 电量环按剩余的宽、高**等比缩放撑满**（2026-09-23 产品：「圈的直径再大一点，结合 UI 看
+                      // 实际明显小一圈」）。原来是只缩不放（scaleDown）：宽屏上还是稿子的 263，比稿子占屏比例小；
+                      // 高度被下面几块吃掉时还会再缩。稿子 375 宽屏上环 263 ≈ 屏宽 70%，这里按宽撑满后比例一致。
+                      Expanded(
+                        child: Align(
+                          key: const Key('mower-status-viewport'),
+                          alignment: Alignment.center,
+                          child: FittedBox(fit: BoxFit.contain, child: card),
+                        ),
+                      ),
                       const SizedBox(height: 4),
                       ...lower,
                     ],
                   ),
                 );
-              }
-              return Padding(
-                key: const Key('mower-control-scroll-view'),
-                padding: const EdgeInsets.fromLTRB(20, 6, 20, 14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    // 电量环按剩余的宽、高**等比缩放撑满**（2026-09-23 产品：「圈的直径再大一点，结合 UI 看
-                    // 实际明显小一圈」）。原来是只缩不放（scaleDown）：宽屏上还是稿子的 263，比稿子占屏比例小；
-                    // 高度被下面几块吃掉时还会再缩。稿子 375 宽屏上环 263 ≈ 屏宽 70%，这里按宽撑满后比例一致。
-                    Expanded(
-                      child: Align(
-                        key: const Key('mower-status-viewport'),
-                        alignment: Alignment.center,
-                        child: FittedBox(fit: BoxFit.contain, child: card),
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    ...lower,
-                  ],
-                ),
-              );
-            },
+                // 正好一屏：高度钉成可视区高度（排版同原来），外面套可滚动容器只为能下拉刷新。
+                return SingleChildScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  child: SizedBox(height: constraints.maxHeight, child: fitted),
+                );
+              },
+            ),
           ),
         ),
       ),
     );
+  }
+
+  /// 下拉刷新：重拉设备清单（涂鸦云端，SDK 设备模型随之更新），再现读 SDK 设备模型、刷新连接。
+  /// 效果同退出重进，但不重置下发保护；清单失败仍照常现读，并提示原因（没网时页面已有网络提示，不再叠）。
+  Future<void> _pullRefresh() async {
+    final state = FlowerpotScope.of(context);
+    state.logMowerInteraction('下拉刷新 → 割草机首页：重拉设备清单、现读 SDK 设备模型');
+    final result = await state.reloadDevices();
+    if (!mounted) return;
+    await _device.refreshFromSdk(state);
+    if (!mounted || result.success || state.deviceLoadOffline) return;
+    showAppMessage(context, result.message, tone: AppMessageTone.error);
   }
 }
 

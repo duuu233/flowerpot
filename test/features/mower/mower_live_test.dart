@@ -252,6 +252,40 @@ void main() {
     device.resetForTest();
   });
 
+  testWidgets('兜底现读：补上没推到页面的值并记日志，没变化不记，等回显的 DP 不盖回', (tester) async {
+    final repository = _MowerRepository()
+      ..rawDpsByDevice[_mowerId] = <int, Object?>{
+        MowerDp.battery: 80,
+        MowerDp.chargingStatus: 'not_charging',
+        MowerDp.mode: 'standby',
+        MowerDp.status: 'standby',
+      };
+    final state = await _state(repository);
+    final device = MowerDevice.instance;
+    await device.bind(state, owner: _owner, deviceId: _mowerId);
+    await tester.pump();
+    int fills() =>
+        state.interactionLog.where((line) => line.contains('兜底 ←')).length;
+
+    repository.rawDpsByDevice[_mowerId]!
+      ..[MowerDp.battery] = 76
+      ..[MowerDp.chargingStatus] = 'charging';
+    await device.resyncFromSdk(state);
+    expect(device.battery, 76);
+    expect(device.charging, MowerChargingStatus.charging);
+    expect(fills(), 1);
+
+    await device.resyncFromSdk(state);
+    expect(fills(), 1, reason: '没有变化：不刷新、不记日志');
+
+    // 刚下发 DP3、还在等回显：快照里的旧值不盖回（下发后 5 秒保护）
+    device.setMode(state, MowerMode.spot);
+    await tester.pump();
+    await device.resyncFromSdk(state);
+    expect(device.mode, MowerMode.spot);
+    device.resetForTest();
+  });
+
   testWidgets('回显到了就以回显为准，到点也不回弹', (tester) async {
     final repository = _MowerRepository()
       ..rawDpsByDevice[_mowerId] = <int, Object?>{

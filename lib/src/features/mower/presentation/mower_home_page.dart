@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../../app/flowerpot_app.dart';
 import '../../../design_system/design_system.dart';
+import '../../../routes/app_routes.dart';
 import '../mower_device.dart';
 import '../../devices/presentation/device_online_guard.dart';
 import 'mower_control_page.dart';
@@ -54,7 +55,7 @@ class MowerHomePage extends StatefulWidget {
   State<MowerHomePage> createState() => _MowerHomePageState();
 }
 
-class _MowerHomePageState extends State<MowerHomePage> {
+class _MowerHomePageState extends State<MowerHomePage> with RouteAware {
   late MowerTab _tab = widget.initialTab;
   StreamSubscription<String>? _failures;
 
@@ -83,6 +84,33 @@ class _MowerHomePageState extends State<MowerHomePage> {
     });
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route != null) AppRoutes.routeObserver.subscribe(this, route);
+  }
+
+  /// 上面压着的页面退掉、本页回到最上层（2026-12-01）。
+  ///
+  /// `MowerDevice` 是单例：在列表连点会叠开两套割草机页面，上面那套退出时把绑定一起解掉，
+  /// 留下的这套就再也收不到上报（电量、充电、状态都不动，要退出重进才变）。这里发现绑定已不是
+  /// 本页的，就按本页设备重绑——效果同退出重进。二级页（设备参数等）退回来时绑定仍是本页的，不动。
+  /// 放到下一帧：pop 处理中不在这里通知监听者。
+  @override
+  void didPopNext() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || MowerDevice.instance.isBoundTo(this)) return;
+      unawaited(
+        MowerDevice.instance.bind(
+          FlowerpotScope.of(context),
+          owner: this,
+          deviceId: widget.deviceId,
+        ),
+      );
+    });
+  }
+
   void _onTabRequest() {
     final tab = MowerHomePage.tabRequests.value;
     if (tab == null || !mounted) return;
@@ -92,6 +120,7 @@ class _MowerHomePageState extends State<MowerHomePage> {
 
   @override
   void dispose() {
+    AppRoutes.routeObserver.unsubscribe(this);
     MowerHomePage.tabRequests.removeListener(_onTabRequest);
     unawaited(_failures?.cancel());
     MowerDevice.instance.release(this);

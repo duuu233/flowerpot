@@ -37,6 +37,9 @@ class DeviceListPage extends StatelessWidget {
     FlowerpotState state,
     SmartPlanterDevice device,
   ) {
+    // 防连点（2026-12-01）：第一下已经压上新页面、本页不在最上层了，后面的点击不再开第二个。
+    // 割草机页面共用一个 MowerDevice，叠开两套时上面那套退出会把绑定解掉，留下那套就不再刷新。
+    if (ModalRoute.of(context)?.isCurrent == false) return;
     // 这里已经是设备列表页，提示即可，不用再往列表页跳。
     // ⚠️ 割草机不拦（2026-09-23）：它只连蓝牙也能控制，而蓝牙是进了割草机页面才去连的——
     // 这里按「Wi-Fi 离线」拦下，就永远连不上蓝牙。花盆照旧拦。

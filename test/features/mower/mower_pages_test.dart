@@ -1322,6 +1322,90 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('首页兜底现读：实时上报没推到页面时，3 秒内按 SDK 设备模型补上电量、充电和状态', (
+    tester,
+  ) async {
+    final repository = await _pumpMowerHome(tester, <int, Object?>{
+      MowerDp.battery: 80,
+      MowerDp.chargingStatus: 'not_charging',
+      MowerDp.status: 'goto_charge',
+    });
+    String? chip() =>
+        tester.widget<Text>(find.byKey(const Key('mower-status-chip'))).data;
+    expect(chip(), '回桩');
+    expect(find.text('电量 80%'), findsOneWidget);
+
+    // 到桩充电：SDK 设备模型已是新值，但实时上报没推到页面
+    repository.rawDpsByDevice[_mowerId]!
+      ..[MowerDp.battery] = 79
+      ..[MowerDp.chargingStatus] = 'charging'
+      ..[MowerDp.status] = 'wait_charge';
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+
+    expect(chip(), '等待充电');
+    expect(find.textContaining('充电中', findRichText: true), findsOneWidget);
+    expect(find.textContaining('79%', findRichText: true), findsOneWidget);
+    MowerDevice.instance.resetForTest();
+  });
+
+  testWidgets('首页下拉刷新：重拉设备清单并现读 SDK 设备模型', (tester) async {
+    final repository = await _pumpMowerHome(tester, <int, Object?>{
+      MowerDp.battery: 80,
+    });
+    final state = FlowerpotScope.of(tester.element(find.byType(MowerHomePage)));
+    expect(find.text('电量 80%'), findsOneWidget);
+
+    repository.rawDpsByDevice[_mowerId]![MowerDp.battery] = 70;
+    await tester.fling(
+      find.byKey(const Key('mower-control-scroll-view')),
+      const Offset(0, 300),
+      1000,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+
+    expect(
+      state.interactionLog.any((line) => line.contains('下拉刷新 → 割草机首页')),
+      isTrue,
+    );
+    expect(find.text('电量 70%'), findsOneWidget);
+    MowerDevice.instance.resetForTest();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('叠开两套割草机页面：上面那套退出后，下面那套重绑并继续随上报刷新', (tester) async {
+    final repository = await _pumpMowerHome(tester, <int, Object?>{
+      MowerDp.battery: 80,
+    }, observeRoutes: true);
+    final nav = tester.state<NavigatorState>(find.byType(Navigator));
+    unawaited(
+      nav.push(
+        MaterialPageRoute<void>(
+          builder: (_) => MowerHomePage(
+            deviceId: _mowerId,
+            now: () => DateTime(2026, 10, 10, 12, 30),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    nav.pop();
+    await tester.pumpAndSettle();
+    expect(find.byType(MowerHomePage), findsOneWidget);
+
+    repository.rawDpsByDevice[_mowerId]![MowerDp.battery] = 66;
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower(), changedDps: <int>{MowerDp.battery}),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('电量 66%'), findsOneWidget);
+    MowerDevice.instance.resetForTest();
+    expect(tester.takeException(), isNull);
+  });
+
   group('首页计划卡：今日计划 / 手动计划（DP121 计划类型，2026-10-30）', () {
     // 2026-10-11 是周日，_week() 里周日两个时段 08:00-09:00、14:00-15:00，带修边。
     int seconds(DateTime time) => time.millisecondsSinceEpoch ~/ 1000;
@@ -2271,6 +2355,7 @@ Future<MockTuyaRepository> _pumpMowerHome(
   void Function(MockTuyaRepository repository)? setup,
   MockTuyaRepository? repositoryOverride,
   DateTime Function()? now,
+  bool observeRoutes = false,
 }) async {
   // 发送队列必须在 testWidgets 的假时钟区域内创建，setUp 的外层 Future 不会被 pump 推进。
   MowerDevice.instance.resetForTest();
@@ -2298,6 +2383,9 @@ Future<MockTuyaRepository> _pumpMowerHome(
         localizationsDelegates: GlobalMaterialLocalizations.delegates,
         supportedLocales: const [Locale('zh'), Locale('en')],
         theme: buildAppTheme(),
+        navigatorObservers: observeRoutes
+            ? <NavigatorObserver>[AppRoutes.routeObserver]
+            : const <NavigatorObserver>[],
         home: MowerHomePage(
           deviceId: _mowerId,
           now: now ?? () => DateTime(2026, 10, 10, 12, 30),
