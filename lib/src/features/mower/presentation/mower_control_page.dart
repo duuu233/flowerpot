@@ -464,7 +464,13 @@ class _MowerControlPageState extends State<MowerControlPage> {
                   tone: _tone,
                   percent: _device.hasBatteryReport ? _device.battery : null,
                   chargingLabel: _device.chargingLabel,
-                  statusLabel: _device.shutdown ? '已关机' : _device.status.label,
+                  // 2026-12-01 产品：离线优先显示「离线」，与设备列表胶囊一致；
+                  // 在线才按 DP 显示（DP113 已关机，否则 DP5 工作状态）。
+                  statusLabel: !_device.online
+                      ? '离线'
+                      : _device.shutdown
+                      ? '已关机'
+                      : _device.status.label,
                   wifiLinked: _device.wifiLinked,
                   bleLinked: _device.bleLinked,
                 ),

@@ -1284,6 +1284,44 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('首页状态胶囊：离线优先显示「离线」，在线按 DP（DP113 已关机 / DP5 工作状态）', (tester) async {
+    final repository = await _pumpMowerHome(tester, <int, Object?>{
+      MowerDp.status: 'mowing',
+    });
+    String? chip() =>
+        tester.widget<Text>(find.byKey(const Key('mower-status-chip'))).data;
+    expect(chip(), '随机割草');
+
+    // 离线：不再显示离线前的 DP5，和设备列表一样写「离线」
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower().copyWith(online: false)),
+    );
+    await tester.pumpAndSettle();
+    expect(chip(), '离线');
+
+    // 重新上线：回到 DP5
+    repository.pushDeviceUpdate(DeviceUpdate.changed(_mower()));
+    await tester.pumpAndSettle();
+    expect(chip(), '随机割草');
+
+    // 在线时报 DP113 关机：写「已关机」；随后断电离线：改写「离线」，黄条仍是关机提示
+    repository.rawDpsByDevice[_mowerId]![MowerDp.shutdownReport] = true;
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower(), changedDps: <int>{MowerDp.shutdownReport}),
+    );
+    await tester.pumpAndSettle();
+    expect(chip(), '已关机');
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower().copyWith(online: false)),
+    );
+    await tester.pumpAndSettle();
+    expect(chip(), '离线');
+    expect(find.text('割草机已关机，开机后可继续操作'), findsOneWidget);
+
+    MowerDevice.instance.resetForTest();
+    expect(tester.takeException(), isNull);
+  });
+
   group('首页计划卡：今日计划 / 手动计划（DP121 计划类型，2026-10-30）', () {
     // 2026-10-11 是周日，_week() 里周日两个时段 08:00-09:00、14:00-15:00，带修边。
     int seconds(DateTime time) => time.millisecondsSinceEpoch ~/ 1000;

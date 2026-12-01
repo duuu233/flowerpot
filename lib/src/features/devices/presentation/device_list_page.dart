@@ -144,6 +144,7 @@ class DeviceListPage extends StatelessWidget {
                     return _DeviceListCard(
                       key: Key('device-list-item-${device.id}'),
                       device: device,
+                      shutdown: state.isMowerShutdown(device.id),
                       onTap: () => _openDevice(context, state, device),
                     );
                   },
@@ -216,10 +217,18 @@ class _AddDeviceButton extends StatelessWidget {
 }
 
 class _DeviceListCard extends StatelessWidget {
-  const _DeviceListCard({required this.device, required this.onTap, super.key});
+  const _DeviceListCard({
+    required this.device,
+    required this.onTap,
+    this.shutdown = false,
+    super.key,
+  });
 
   final SmartPlanterDevice device;
   final VoidCallback onTap;
+
+  /// 割草机报过 DP113 关机（`FlowerpotState.isMowerShutdown`），显示规则见 [_OnlinePill]。
+  final bool shutdown;
 
   @override
   Widget build(BuildContext context) {
@@ -263,7 +272,7 @@ class _DeviceListCard extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      _OnlinePill(online: device.online),
+                      _OnlinePill(online: device.online, shutdown: shutdown),
                     ],
                   ),
                 ),
@@ -311,14 +320,18 @@ class _DeviceListIcon extends StatelessWidget {
   Widget _blank() => const SizedBox(width: _width, height: _height);
 }
 
+/// 列表状态胶囊（2026-12-01 产品）：在线状态取涂鸦 SDK online，离线优先显示「离线」；
+/// 在线时割草机报过 DP113 关机（true）显示「已关机」（灰色，同离线），否则「在线」。
+/// 割草机首页状态胶囊同一优先级（`MowerControlPage`），两页一致。
 class _OnlinePill extends StatelessWidget {
-  const _OnlinePill({required this.online});
+  const _OnlinePill({required this.online, this.shutdown = false});
 
   final bool online;
+  final bool shutdown;
 
   @override
   Widget build(BuildContext context) {
-    final lit = online;
+    final lit = online && !shutdown;
     final foreground = lit ? AppColors.brandPrimary : AppColors.textSecondary;
     final background = lit
         ? AppColors.brandSurface
@@ -342,7 +355,11 @@ class _OnlinePill extends StatelessWidget {
             ),
             const SizedBox(width: 7),
             Text(
-              lit ? '在线' : '离线',
+              !online
+                  ? '离线'
+                  : shutdown
+                  ? '已关机'
+                  : '在线',
               style: TextStyle(color: foreground, fontSize: 14, height: 1),
             ),
           ],

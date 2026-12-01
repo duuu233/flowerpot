@@ -1840,8 +1840,8 @@ class FlowerpotState extends ChangeNotifier {
 
   /// 这台割草机是不是「已关机」（DP113 报 true 之后、下次开机之前）。
   ///
-  /// 割草机控制页按它显示「已关机」，设备列表在线胶囊只读涂鸦 online；离线不再当成异常离线处理
-  /// （不降级连蓝牙、不报「掉线」）。
+  /// 设备列表胶囊与割草机首页状态胶囊在线时按它显示「已关机」，离线时两页都优先显示「离线」
+  /// （2026-12-01 产品）；离线不再当成异常离线处理（不降级连蓝牙、不报「掉线」）。
   bool isMowerShutdown(String deviceId) => _mowerShutdown.containsKey(deviceId);
 
   /// 实时上报里带了 DP113：true 置位（连发的 9 次只认第一次），false 清掉。
@@ -1882,7 +1882,8 @@ class FlowerpotState extends ChangeNotifier {
   }
 
   /// 设备清单刚拉回来：离线的割草机，快照里 DP113 还是 true = 上次是非在桩关机，
-  /// 列表一打开就显示「已关机」而不是「离线」。在线的不认（开机首报 false 之前的旧值）。
+  /// 一开始就按「已关机」处理（门禁、首页黄条；状态胶囊离线优先仍写「离线」）。
+  /// 在线的不认（开机首报 false 之前的旧值）。
   Future<void> _seedMowerShutdown(int epoch) async {
     var changed = false;
     for (final device in _devices.toList(growable: false)) {

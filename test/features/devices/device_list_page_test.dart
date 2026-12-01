@@ -303,6 +303,63 @@ void main() {
     });
   }
 
+  testWidgets('割草机实时报 DP113 关机：在线写「已关机」，离线优先写「离线」，开机回到「在线」', (
+    tester,
+  ) async {
+    final mower = _device(
+      id: 'mower-01',
+      name: '割草机',
+      online: true,
+      productId: MowerDp.productId,
+    );
+    final repository = _DeviceListRepository([mower])
+      ..rawDpsByDevice['mower-01'] = <int, Object?>{};
+    final state = await _pumpDeviceList(
+      tester,
+      const Size(375, 812),
+      repository: repository,
+    );
+    // 接上设备上报监听（列表 helper 只拉清单），不要后台在线轮询。
+    await state.initialize();
+    state.pauseDeviceWatch();
+    await tester.pump();
+    Finder pill(String text) => find.descendant(
+      of: find.byKey(const Key('device-list-item-mower-01')),
+      matching: find.text(text),
+    );
+    expect(pill('在线'), findsOneWidget);
+
+    // 关机：设备连发 DP113=true，涂鸦还没判离线
+    repository.rawDpsByDevice['mower-01']![MowerDp.shutdownReport] = true;
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(mower, changedDps: <int>{MowerDp.shutdownReport}),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(pill('已关机'), findsOneWidget);
+    expect(pill('在线'), findsNothing);
+
+    // 断电离线：离线优先（与割草机首页一致）
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(mower.copyWith(online: false)),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(pill('离线'), findsOneWidget);
+    expect(pill('已关机'), findsNothing);
+
+    // 下次开机：上线并首报 DP113=false
+    repository.rawDpsByDevice['mower-01']![MowerDp.shutdownReport] = false;
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(mower, changedDps: <int>{MowerDp.shutdownReport}),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(pill('在线'), findsOneWidget);
+    expect(pill('已关机'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('设备列表读不出来时给错误和重试，而不是「暂无设备」', (tester) async {
     await tester.binding.setSurfaceSize(const Size(375, 812));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -364,11 +421,12 @@ Future<FlowerpotState> _pumpDeviceList(
   ValueChanged<Object?>? onPlantPickerArguments,
   ValueChanged<Object?>? onMowerArguments,
   Map<String, Map<int, Object?>> rawDps = const <String, Map<int, Object?>>{},
+  _DeviceListRepository? repository,
 }) async {
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final state = FlowerpotState(
-    repository: _DeviceListRepository(devices ?? _devices)
+    repository: (repository ?? _DeviceListRepository(devices ?? _devices))
       ..rawDpsByDevice.addAll(rawDps)
       ..productNames.addAll(productNames),
   );
