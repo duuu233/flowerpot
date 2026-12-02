@@ -2,7 +2,7 @@
 
 > 文档类型：Product / Integration Contract
 > 状态：Active
-> 最后核验：2026-12-01（列表与割草机首页状态胶囊：离线优先，在线叠 DP113 已关机；未运行测试）；2026-10-21（在线轮询3秒、清单刷新逐项合并；未真机、未运行测试）
+> 最后核验：2026-12-02（iOS 在线改按 isCloudOnline || isLocalOnline，与 Android getIsOnline 同口径，不含蓝牙；未编译、未真机）；2026-12-01（列表与割草机首页状态胶囊：离线优先，在线叠 DP113 已关机；未运行测试）；2026-10-21（在线轮询3秒、清单刷新逐项合并；未真机、未运行测试）
 > 适用范围：花盆与割草机设备列表及共享在线字段
 
 ## 唯一来源
@@ -13,14 +13,14 @@
 - 前台每 3 秒读涂鸦 SDK 缓存（2026-10-21 由 8 秒缩短），回前台同步缓存及清单。读失败、无记录保留最后收到的 SDK 状态，不把未知改成离线。
 - 已移除 20 秒 `requestWifiSignal` 探测调度及连续两次超时判离线逻辑；该原生能力仍可用，但不参与在线状态维护。
 - SDK 查询不能覆盖查询发起后收到的新 SDK 快照/推送，旧登录会话的迟到查询丢弃。设备清单查询期间来过推送时，只把那几个DP/在线值叠到新清单上，其余字段仍用这次 SDK 新值（2026-10-21，此前整台退回旧快照）；状态层只保护清单返回之后才到的推送。Repository 同步 SDK 在线查询结果到 DP 合并快照，DP-only 报文不恢复旧在线值。
-- `online` 可代表 SDK 认可的可通信状态，包括支持的 Wi-Fi/LAN/BLE 通道；不自行改成只看云端或只看 Wi-Fi。
+- `online` = 设备经云端或局域网在线，**不含蓝牙**，两端同一口径（2026-12-02 用户：iOS 跟 Android 对齐）。Android `DeviceBean.getIsOnline` 按涂鸦文档即「局域网或云端在线」；iOS `ThingSmartDeviceModel.isOnline` 按涂鸦文档是 Wi-Fi / 局域网 / 蓝牙任一，割草机首页连上、断开蓝牙时 iOS 在线 / 离线来回跳，所以 iOS 改取 SDK 模型的 `isCloudOnline || isLocalOnline`（两个属性都读不到时退回 `isOnline`）。仍只用涂鸦 SDK 的值，不用 App 自己的判断。蓝牙连没连只用于图标与下发通道（`deviceLinkState`）。
 
 ## 双端桥接
 
 | 平台 | 设备清单与状态 | 限制 |
 | --- | --- | --- |
 | Android | `DeviceBean.getIsOnline/isOnline`、`IDevListener.onStatusChanged`、`deviceOnlineStates` | `onNetworkStatusChanged` 的网络可用值不写入设备 `online`；DP 更新不合成在线值 |
-| iOS | `ThingSmartDeviceModel.isOnline`、`deviceInfoUpdate`、`deviceOnlineUpdate`、`deviceOnlineStates` | 仅转发 SDK 模型字段，不根据本地网络或 DP 推断；Windows 未能 Xcode 编译 |
+| iOS | `ThingSmartDeviceModel.isCloudOnline || isLocalOnline`（2026-12-02 前为 `isOnline`，含蓝牙）、`deviceInfoUpdate`、`deviceOnlineUpdate`、`deviceOnlineStates`、设备清单 | 三处来源共用 `FlowerpotTuyaBridge.deviceOnline`；仅转发 SDK 模型字段，不根据本地网络或 DP 推断；未 Xcode 编译 |
 
 官方契约参考：[Android 设备回调](https://developer.tuya.com/en/docs/app-development/devicemanage?id=Ka6ki8r2rfiuu)、[iOS 设备模型](https://developer.tuya.com/en/docs/app-development/ios-saas-commercial-lighting-device-manager?id=Kampuheit31oz)、[iOS Delegate 接口](https://tuya.github.io/tuyasmart_home_ios_sdk_api_reference/ios-arm64_2_thing_smart_device_core_kit_8framework_2_headers_2_thing_smart_device_8h_source.html)。
 

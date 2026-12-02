@@ -159,8 +159,10 @@ final class FlowerpotTuyaBridge: NSObject {
       var states: [String: Bool] = [:]
       for id in ids {
         watchDevice(id)
-        if let device = watched[id] ?? ThingSmartDevice(deviceId: id) {
-          states[id] = device.deviceModel.isOnline
+        if let device = watched[id] ?? ThingSmartDevice(deviceId: id),
+          let online = Self.deviceOnline(device.deviceModel)
+        {
+          states[id] = online
         }
       }
       result(states)
@@ -1141,12 +1143,27 @@ final class FlowerpotTuyaBridge: NSObject {
     ]
   }
 
+  /// 设备在线，与 Android `DeviceBean.getIsOnline`（局域网或云端在线）同一口径（2026-12-02）。
+  ///
+  /// iOS `ThingSmartDeviceModel.isOnline` 按涂鸦文档是 Wi-Fi / 局域网 / 蓝牙任一在线；割草机这种
+  /// Wi-Fi + 蓝牙双模设备，首页连上、断开蓝牙都会让它跟着变，状态在「在线 / 离线」之间来回跳，
+  /// Android 的 getIsOnline 不含蓝牙，没有这个现象。所以取 `isCloudOnline || isLocalOnline`
+  /// （按属性名安全读取）；这一版 SDK 两个属性都读不到时退回 `isOnline`。蓝牙连没连另看
+  /// `deviceLinkState`，只管图标与下发通道。没有设备模型时返回 nil（不知道，不改）。
+  fileprivate static func deviceOnline(_ model: ThingSmartDeviceModel?) -> Bool? {
+    guard let model else { return nil }
+    let cloud = advNumber(model, "isCloudOnline")?.boolValue
+    let lan = advNumber(model, "isLocalOnline")?.boolValue
+    if cloud == nil && lan == nil { return model.isOnline }
+    return cloud == true || lan == true
+  }
+
   private func deviceMap(_ device: ThingSmartDeviceModel) -> [String: Any?] {
     return [
       "deviceId": device.devId,
       "productId": device.productId,
       "name": device.name,
-      "online": device.isOnline,
+      "online": Self.deviceOnline(device) ?? false,
       "activeTime": device.activeTime,
       "mac": device.uuid,
       // 涂鸦平台上给这个产品配的图（同 Android DeviceBean.getIconUrl），设备列表那一列画的就是它。
@@ -1191,7 +1208,8 @@ extension FlowerpotTuyaBridge: ThingSmartDeviceDelegate {
   func deviceOnlineUpdate(_ device: ThingSmartDevice) {
     let model = device.deviceModel
     guard let id = model.devId else { return }
-    emit(["deviceId": id, "online": model.isOnline])
+    // 只按云端 / 局域网（同 Android）：蓝牙连上、断开也会回调到这里，值不变时 Dart 不改页面。
+    emit(["deviceId": id, "online": FlowerpotTuyaBridge.deviceOnline(model) ?? model.isOnline])
   }
 
   /// 设备告警（MQTT 56），对应 Android `registerWarnMessageListener` 的 `onWarnMessageArrived`。
