@@ -4278,8 +4278,8 @@ class FlowerpotState extends ChangeNotifier {
   ///
   /// - SDK 失败/超时收尾、还在 [otaResumeWindow] 内的；
   /// - 进行中但已在核验结果（SDK 先放弃了）或停滞的；
-  /// - [afterBackground] 时 iOS 上所有进行中的：iOS 没有进度查询兜底，挂起期间的回调
-  ///   全丢了，只能回来再问一次。Android 每 3 秒查询，进行中的不必重挂。
+  /// - [afterBackground] 时 iOS 上所有进行中的：iOS 挂起期间回调会丢、3 秒查询的计时器也停着
+  ///   （2026-12-02 起 iOS 同 Android 每 3 秒查询），回来再问一次并重开查询。Android 进程不挂起，不必重挂。
   bool _otaResumeWanted(String id, {required bool afterBackground}) {
     final local = _otaProgress[id];
     if (local == null) return false;

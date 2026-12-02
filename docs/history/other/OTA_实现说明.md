@@ -1,5 +1,15 @@
 # 固件升级状态监控（花盆 / 割草机）
 
+## 2026-12-02 iOS 改用新版升级接口（与 Android 对齐）
+
+问题：iOS 割草机升级一直只显示「固件安装中」、没有百分比。iOS 原走旧接口 `upgradeFirmware` + `firmwareUpgradeProgress`，只有百分比、没有阶段码与查询兜底；旧进度回调的 `progress` 没有文档口径，桥接按 0–1 乘 100，现场首个进度就成了 100%（≥98 即安装中），之后越界的值被 Dart 丢掉，界面一直停在安装中（说明给的是 0–100）。
+
+- 发起：`startFirmwareUpgrade:`（传选中的那条固件，接口无受理回调，调用即回答已发起），与 Android Service API `startFirmwareUpgrade` 对应；发起前同 Android 预检 `canUpgrade=false` → `ota_precheck_failed`（原因取 `remind`）。
+- 状态：`device:otaUpdateStatusChanged:` 与每 3 秒 `getFirmwareUpgradingStatus` 查询共用 `reportOtaStatus`，映射同 Android `TuyaOtaServiceBridge.report`：3 成功、4 失败、7 超时，1 / 2 / 5 / 6 / 13 / 14 / 100 进行中带阶段码，进度 0–100（-1 等越界不转）；只认本次组件；没见过进行中之前查询拿到的终态按上次残留忽略；5005 直接失败。查询最多跑 120 分钟，出终态、释放实例、退出登录时停。
+- 接回（SDK 报 2/5）：同样开 3 秒查询，并带阶段码回一条 running。
+- 旧回调 `firmwareUpgradeProgress` 仍转（同一台设备可能两种回调都来）：按 0–100 取，只有 0 与 1 之间的小数才当比例；越界不转。`deviceFirmwareUpgradeSuccess / Failure` 照旧。
+- 未编译、未真机：`otaUpdateStatusChanged:` 是 delegate 可选方法，签名对不上只会不回调，这时靠 3 秒查询出进度；`startFirmwareUpgrade:`、`getFirmwareUpgradingStatus:failure:` 是直接调用，SDK 7.11 文档有此接口，编译以 Xcode 为准。
+
 ## 2026-10-23 中断后接回（关 App、息屏、断网恢复）
 
 产品口径：OTA 中途用户关闭 App、手机息屏、网络中断，恢复后要继续。设备对接涂鸦 SDK，手机断开不影响设备自己下载、安装；App 只需**重新问 SDK → 仍在升级就挂回监听**，**绝不重新下发**。
@@ -7,13 +17,13 @@
 | 场景 | 现在的行为 |
 | --- | --- |
 | 关掉 App 重开 | 进设备页（`FirmwareReminderHost`）、花盆「其他设置」页的静默检查，以及点升级入口，都经 `FlowerpotState.checkFirmware`；SDK 报升级中（2/5）即 `_reattachOta`：建好「升级中」状态并调原生启动接口（原生对 2/5 只挂监听），那一行直接显示「升级中 N%」，点入口直接打开进度弹层。 |
-| 息屏 / 切后台回来 | `resumeDeviceWatch` 立即 `_resumeOtaTasks(afterBackground: true)`：SDK 非明确失败 120 分钟内、核验中、停滞的设备重新问 SDK；**iOS 另含所有进行中的**（iOS 无进度查询兜底，挂起期间回调会丢）。Android 进度正常在走的不重挂（每 3 秒查询兜底）。 |
+| 息屏 / 切后台回来 | `resumeDeviceWatch` 立即 `_resumeOtaTasks(afterBackground: true)`：SDK 非明确失败 120 分钟内、核验中、停滞的设备重新问 SDK；**iOS 另含所有进行中的**（挂起期间回调会丢、3 秒查询计时器也停，回来重挂并重开查询；2026-12-02 前 iOS 无查询兜底）。Android 进度正常在走的不重挂（每 3 秒查询兜底）。 |
 | 断网恢复 | 无常驻网络监听；前台在线轮询（3 秒）每拍调 `_resumeOtaTasks`，同一台最多 10 秒问一次，断网期间问不到就等下一拍，网通后接回。 |
 | 接回之后 | 同一目标版本保留原百分比（只增不减），清掉核验/停滞，弹层与那一行接着走；`_otaInterruptedAt` 清除。 |
 | SDK 已查不到这次升级 | 回来后 SDK 返回无可升级固件：仍在等结果的这次转核验（`_verifyOtaAfterResume`），现读 SDK 设备版本 / 本次版本 DP，对上目标即完成；2 分钟无结果显示「暂未确认升级结果」可关闭。SDK 仍报待装（1）则不下结论，照旧等事件与停滞提示。 |
 
 - 明确拒绝（`firmware_changed` / `firmware_component_missing` / `ota_precheck_failed` / `ota_start_failed` / `5005`、割草机 DP116=7/20）不接回；SDK 只要不报 2/5 就不会接回。
-- iOS 原生：`checkFirmware` 先取 1、否则取 2/5 并带 `componentType`、`inProgress`；`startFirmwareUpgrade` 按目标版本 / 组件筛选，只有 2/5 时只留实例与 delegate 并回一条 running，不调用 `upgradeFirmware`。iOS 仍无阶段码与进度查询。
+- iOS 原生：`checkFirmware` 先取 1、否则取 2/5 并带 `componentType`、`inProgress`；`startFirmwareUpgrade` 按目标版本 / 组件筛选，只有 2/5 时只留实例与 delegate 并回一条 running，不重新发起。2026-12-02 起 iOS 也有阶段码与 3 秒查询，见文首。
 - 未覆盖：重开 App 时设备正处于安装重启而离线，入口仍先提示离线（重新上线后设备页会自动再查、接回）。
 
 ## 2026-10-21 SDK报错后的结果核验（当前口径，替代10-20「仅安装阶段」限制）
@@ -145,7 +155,7 @@ App 继续使用涂鸦SDK传输、安装和进度监听，没有自行切分固�
 
 | Android（旧 `IOtaListener` 兼容路径，7.5.1） | iOS（设备 delegate） | 转成 |
 | --- | --- | --- |
-| `onProgress(type, percent)` | `firmwareUpgradeProgress` | `running` + 百分比 |
+| `onProgress(type, percent)` | `firmwareUpgradeProgress`（旧接口；2026-12-02 起按 0–100 取） | `running` + 百分比 |
 | `onStatusChanged(code, type)` | 无 | `running` + 阶段码（只转下表中的码） |
 | `onSuccess` | `deviceFirmwareUpgradeSuccess` | `success` |
 | `onFailure` / `onError` | `deviceFirmwareUpgradeFailure` | `failed` + 失败原因 |
@@ -230,7 +240,7 @@ Android 现优先使用 `registerDevOTAListener` 的 `firmwareUpgradeStatus`，�
 - **App 重启后内存进度丢失**：Android 手动检查已识别 SDK 返回的 `upgradeStatus = 2 / 5` 并重新挂接；不保证 SDK 永远返回任务，也未实现启动时无条件自动恢复。iOS 保持原行为。
 - **本轮已修复**：Android 超时/文本失败回调、提前版本上报漏验和割草机 DP116 只提示这三项已修复，见 §2 及[修复记录](history/2026-10/2026-10-12-mower-ota-terminal-fixes.md)。实际 4–5 分钟耗时根因仍待真机时间线。
 
-- iOS 不转发阶段码，只有百分比和成败。
+- ~~iOS 不转发阶段码，只有百分比和成败。~~ 2026-12-02 起 iOS 走 `startFirmwareUpgrade:` + `otaUpdateStatusChanged:` + 3 秒查询，阶段码、百分比、成败与 Android 同一套（见文首）。
 - 涂鸦 App SDK 有没有「新版本可用」的推送接口，还没解包核对。
 - 固件方清单里的「订阅 DP112」：对**割草机**成立——DP112 `fw_version` 是它上报的当前版本，设备重新连上云端时会报一次，App 拿它显示版本，版本变化时设备页会重查新版本（2026-10-21）。花盆的 112 是空气温度，花盆对应的是 DP148。
 

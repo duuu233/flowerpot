@@ -124,6 +124,13 @@ class MowerDevice extends ChangeNotifier {
   ///
   /// null = 设备还没报过（这时不显示任何故障文案，见 [faultMessage]）。
   int? faultBitmap;
+
+  /// DP18 是不是离线前留下的旧值（2026-12-02）：设备离线后 SDK / 云端里的 DP18 停在离线前那一份——
+  /// 没接边界线报了「信号丢失」，关机接好线再开机，设备没重报 DP18 之前首页一直写「信号丢失」。
+  /// 看到离线（含进页时就离线）置上；收到带 DP18 的实时上报才清。整包快照、3 秒兜底现读、
+  /// 下拉刷新读到的仍可能是旧值，不清。只影响首页显示（[visibleFaultBitmap]），[faultBitmap] 照常记设备值。
+  bool _faultStale = false;
+
   MowerFaultAlarm? faultAlarm;
   Completer<MowerFaultAlarm?>? _freshFaultWaiter;
   Timer? _faultReadTimer;
@@ -252,6 +259,8 @@ class MowerDevice extends ChangeNotifier {
     _lastDeviceSnapshot = state.deviceById(deviceId);
     _lastOnline = state.deviceById(deviceId)?.online;
     _lastShutdown = state.isMowerShutdown(deviceId);
+    // 进页时就离线：快照里的 DP18 是离线前的，上线后等设备重报再显示。
+    _faultStale = _lastOnline != true;
     state.addListener(_onStateChanged);
     _reportSub = state.mowerReports
         .where((report) => _isCurrent(report.deviceId, generation))
@@ -297,6 +306,17 @@ class MowerDevice extends ChangeNotifier {
     final was = _lastOnline;
     _lastOnline = online;
     final off = state.isMowerShutdown(id);
+    // 只在「在线 → 离线」这一下置位：设备开机连云的全量上报可能比 SDK 的上线回调先到，
+    // 离线期间每次状态通知都置位会把刚收到的新 DP18 又判成旧值。
+    if (was == true && online != true) {
+      _faultStale = true;
+      if (faultBitmap != null && faultBitmap != 0) {
+        state.logMowerInteraction(
+          '黄条 · 割草机离线：DP${MowerDp.fault}=$faultBitmap 是离线前的值，'
+          '故障文案先不显示，重新上线后等设备重报 DP${MowerDp.fault}',
+        );
+      }
+    }
     if (online != was || off != _lastShutdown) {
       _lastShutdown = off;
       notifyListeners();
@@ -370,6 +390,7 @@ class MowerDevice extends ChangeNotifier {
     battery = 0;
     hasBatteryReport = false;
     faultBitmap = null;
+    _faultStale = false;
     faultAlarm = null;
     charging = MowerChargingStatus.notCharging;
     _chargingReported = false;
@@ -516,6 +537,16 @@ class MowerDevice extends ChangeNotifier {
   /// （同日曾按「上报值 = 文案编号」改过一版，已撤回。）
   String? get faultMessage {
     final value = faultBitmap;
+    return value == null ? null : MowerFault.firstMessage(value);
+  }
+
+  /// 首页黄条与「设备告警」弹窗认的 DP18（2026-12-02）：离线时、以及离线后重新上线但设备还没
+  /// 重报 DP18 时为 null（不显示离线前的旧故障）；其余同 [faultBitmap]。
+  int? get visibleFaultBitmap => online && !_faultStale ? faultBitmap : null;
+
+  /// [visibleFaultBitmap] 对应的黄条文案（位序最低的一条）。
+  String? get visibleFaultMessage {
+    final value = visibleFaultBitmap;
     return value == null ? null : MowerFault.firstMessage(value);
   }
 
@@ -912,6 +943,10 @@ class MowerDevice extends ChangeNotifier {
       );
     } else {
       _applyReported(dps, only: changed);
+      // 设备重报了 DP18（开机连云全量上报、60 秒兜底或变化即报）：离线前的旧值作废，按这次的显示。
+      if (changed.contains(MowerDp.fault) && dps.containsKey(MowerDp.fault)) {
+        _faultStale = false;
+      }
       for (final dp in changed) {
         if (dp != MowerDp.mowSchedule ||
             TuyaRaw.bytes(dps[dp])?.length == MowerScheduleCodec.bytes) {

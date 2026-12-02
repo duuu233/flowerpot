@@ -84,6 +84,14 @@ final class FlowerpotTuyaBridge: NSObject {
   /// 这里，出终态或收尾时才放。
   private var upgrading: [String: ThingSmartDevice] = [:]
 
+  /// 本次升级的组件类型（发起或接回的那条固件的 type），按 deviceId 存；新版状态回调与
+  /// 3 秒查询只认这个组件（同 Android 按 firmwareType 过滤）。没有记录 = 不在升级中。
+  private var otaComponents: [String: Int] = [:]
+  /// 本次升级已见过进行中的设备：没见过之前，查询拿到的终态按上一次升级的残留忽略（同 Android）。
+  private var otaObservedRunning: Set<String> = []
+  /// 升级期间每 3 秒查一次 SDK 升级状态（同 Android `getUpgradeProgress` 兜底，只查不发起）。
+  private var otaPolls: [String: Timer] = [:]
+
   /// Last provisioning token and when it was fetched. Never handed to Dart:
   /// it is a short-lived cloud credential and the debug console logs whatever
   /// it receives.
@@ -842,12 +850,14 @@ final class FlowerpotTuyaBridge: NSObject {
           (expectedComponent == nil || $0.type == expectedComponent)
       }
       if matching.first(where: { $0.upgradeStatus.rawValue == 1 }) == nil,
-        matching.contains(where: { $0.upgradeStatus.rawValue == 2 || $0.upgradeStatus.rawValue == 5 })
+        let running = matching.first(where: { $0.upgradeStatus.rawValue == 2 || $0.upgradeStatus.rawValue == 5 })
       {
         // 接回已经在跑的升级：留住实例和 delegate 收进度，绝不重新下发。
+        // 同 Android：带上 SDK 记录里的阶段（2 升级中 / 5 等待唤醒），并开 3 秒查询。
         self.otaLog(id, "接回进行中的升级，不重新下发")
+        self.beginOtaSession(id, device: device, component: Int(running.type), observedRunning: true)
         result(nil)
-        self.emitOta(id, "running")
+        self.emitOta(id, "running", stage: Int(running.upgradeStatus.rawValue))
         return
       }
       guard let pending = matching.first(where: { $0.upgradeStatus.rawValue == 1 }) else {
@@ -856,21 +866,23 @@ final class FlowerpotTuyaBridge: NSObject {
         self.sdkError(result, code: "firmware_up_to_date", message: "当前固件已是最新版本")
         return
       }
-      self.otaLog(id, "调用 SDK upgradeFirmware(type=\(pending.type))")
-      device.upgradeFirmware(
-        pending.type,
-        // 只回答"已发起"：下载和烧录之后几分钟的进度、成败都从 delegate 走
-        // 事件通道，和 Android 一致。
-        success: {
-          self.otaLog(id, "upgradeFirmware 已受理")
-          result(nil)
-        },
-        failure: { error in
-          self.otaLog(id, "upgradeFirmware 失败 \(FlowerpotTuyaBridge.otaError(error))")
-          self.releaseOta(id)
-          self.fail(result, error)
-        }
-      )
+      // 同 Android 预检：固件记录明确不可升级时不发起，原因取平台给的提示。
+      if let reason = FlowerpotTuyaBridge.otaBlockedReason(pending) {
+        self.otaLog(id, "canUpgrade=false，不发起：\(reason)")
+        self.releaseOta(id)
+        self.sdkError(result, code: "ota_precheck_failed", message: reason)
+        return
+      }
+      // 2026-12-02 改用新版接口（与 Android Service API 对齐）：`startFirmwareUpgrade:` 发起，
+      // 进度与阶段走 `otaUpdateStatusChanged:`（0–100 整数 + 阶段码），另每 3 秒
+      // `getFirmwareUpgradingStatus` 查询兜底。旧接口 `upgradeFirmware` 只有百分比、没有阶段，
+      // 而且旧进度回调的口径没有文档，按 0–1 换算时首个进度就成了 100%，界面一直停在「固件安装中」。
+      // 新接口本身没有受理回调：调用即回答"已发起"，失败由状态回调（4 / 7）报上来。
+      self.beginOtaSession(id, device: device, component: Int(pending.type), observedRunning: false)
+      self.otaLog(id, "调用 SDK startFirmwareUpgrade（component=\(pending.type)）")
+      device.startFirmwareUpgrade([pending])
+      self.otaLog(id, "SDK startFirmwareUpgrade 已返回")
+      result(nil)
     }, failure: { [weak self] error in
       self?.otaLog(id, "getFirmwareUpgradeInfo 失败 \(FlowerpotTuyaBridge.otaError(error))")
       self?.releaseOta(id)
@@ -890,11 +902,146 @@ final class FlowerpotTuyaBridge: NSObject {
     return device
   }
 
-  /// 放掉升级用的实例。[watched] 里那台不归这里管：它还要继续收 DP 上报。
+  /// 放掉升级用的实例，并结束本次升级的状态跟踪与 3 秒查询。[watched] 里那台不归这里管：
+  /// 它还要继续收 DP 上报。
   private func releaseOta(_ deviceId: String) {
+    endOtaSession(deviceId)
     guard let device = upgrading.removeValue(forKey: deviceId) else { return }
     otaLog(deviceId, "释放升级用设备实例")
     device.delegate = nil
+  }
+
+  /// 3 秒查询最多跑多久（与 Dart 接回窗口 120 分钟一致）；之后 Dart 接回时会重新开。
+  private static let otaPollLimit: TimeInterval = 120 * 60
+
+  /// 开始跟踪本次升级（同 Android 的 attempt / component / observedRunning）：只认 [component]
+  /// 这个组件的状态；没见过进行中之前，查询拿到的终态按上一次升级的残留忽略。并开 3 秒查询。
+  /// 计时器强引用设备实例：升级期间设备清单变化把监听摘掉，查询照常。
+  private func beginOtaSession(
+    _ deviceId: String,
+    device: ThingSmartDevice,
+    component: Int,
+    observedRunning: Bool
+  ) {
+    endOtaSession(deviceId)
+    otaComponents[deviceId] = component
+    if observedRunning { otaObservedRunning.insert(deviceId) }
+    let startedAt = Date()
+    otaPolls[deviceId] = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self, device] _ in
+      guard let self else { return }
+      guard self.otaComponents[deviceId] != nil else {
+        self.endOtaSession(deviceId)
+        return
+      }
+      if Date().timeIntervalSince(startedAt) > FlowerpotTuyaBridge.otaPollLimit {
+        self.otaLog(deviceId, "3 秒查询已满 120 分钟，停止（重新进入升级时会接回）")
+        self.endOtaSession(deviceId)
+        return
+      }
+      device.getFirmwareUpgradingStatus({ [weak self] status in
+        DispatchQueue.main.async { self?.reportOtaStatus(deviceId, status, snapshot: true) }
+      }, failure: { [weak self] error in
+        self?.otaLog(deviceId, "轮询 getFirmwareUpgradingStatus 失败 \(FlowerpotTuyaBridge.otaError(error))")
+      })
+    }
+  }
+
+  private func endOtaSession(_ deviceId: String) {
+    otaPolls.removeValue(forKey: deviceId)?.invalidate()
+    otaComponents.removeValue(forKey: deviceId)
+    otaObservedRunning.remove(deviceId)
+  }
+
+  /// 新版升级状态（`otaUpdateStatusChanged:` 回调与 3 秒查询共用），映射同 Android
+  /// `TuyaOtaServiceBridge.report`：3 成功、4 失败、7 超时；1 / 2 / 5 / 6 / 13 / 14 / 100 进行中，
+  /// 带阶段码与 0–100 百分比（-1 等越界值表示没有，Dart 沿用上一次的）。5005 弱信号直接失败。
+  /// 只在主线程调用。
+  fileprivate func reportOtaStatus(
+    _ deviceId: String,
+    _ model: ThingSmartFirmwareUpgradeStatusModel?,
+    snapshot: Bool
+  ) {
+    guard let model else { return }
+    let source = snapshot ? "轮询快照" : "状态回调"
+    let stage = Int(model.upgradeStatus.rawValue)
+    let progress = Int(model.progress)
+    let type = Int(model.type)
+    let nsError = model.error as NSError?
+    otaLog(
+      deviceId,
+      "\(source) status=\(stage) type=\(type) progress=\(progress) " +
+        "statusText=\(FlowerpotTuyaBridge.nonEmpty(model.statusText) ?? "nil") " +
+        "\(nsError.map { FlowerpotTuyaBridge.otaError($0) } ?? "error=nil")"
+    )
+    guard let component = otaComponents[deviceId] else {
+      otaLog(deviceId, "\(source)（不在本次升级中，忽略）")
+      return
+    }
+    guard type == component else {
+      otaLog(deviceId, "\(source)（组件 \(type) 不是本次的 \(component)，忽略）")
+      return
+    }
+    if snapshot, [3, 4, 7].contains(stage), !otaObservedRunning.contains(deviceId) {
+      otaLog(deviceId, "轮询快照是终态但本次还没见过进行中，按上一次升级的残留忽略")
+      return
+    }
+    let code = nsError.map { String($0.code) }
+    let message = FlowerpotTuyaBridge.nonEmpty(nsError?.localizedDescription)
+      ?? FlowerpotTuyaBridge.nonEmpty(model.statusText)
+    if code == "5005" {
+      emitOta(deviceId, "failed", message: message ?? "设备信号较弱，请改善网络后重新检查升级。", code: code)
+      releaseOta(deviceId)
+      return
+    }
+    switch stage {
+    case 3:
+      emitOta(deviceId, "success")
+      releaseOta(deviceId)
+    case 4:
+      emitOta(deviceId, "failed", message: message ?? "固件升级失败，请稍后重试。", code: code ?? "ota_failed")
+      releaseOta(deviceId)
+    case 7:
+      emitOta(
+        deviceId, "failed",
+        message: message ?? "固件升级超时，请保持设备通电并稍后重新检查。",
+        code: code ?? "ota_timeout"
+      )
+      releaseOta(deviceId)
+    case 1, 2, 5, 6, 13, 14, 100:
+      let percent = (0...100).contains(progress) ? progress : nil
+      if (percent ?? 0) > 0 || [2, 5, 6, 13, 14].contains(stage) {
+        otaObservedRunning.insert(deviceId)
+      }
+      emitOta(deviceId, "running", percent: percent, stage: stage)
+    default:
+      break
+    }
+  }
+
+  /// 固件记录上的 `canUpgrade` / `remind`（同 Android 预检）。按 KVC 安全读取，属性不在或没给时按可升级处理。
+  fileprivate static func otaBlockedReason(_ model: NSObject) -> String? {
+    guard model.responds(to: NSSelectorFromString("canUpgrade")),
+      let canUpgrade = model.value(forKey: "canUpgrade") as? NSNumber,
+      !canUpgrade.boolValue
+    else { return nil }
+    let remind = model.responds(to: NSSelectorFromString("remind")) ? model.value(forKey: "remind") : nil
+    return nonEmpty(remind) ?? "设备暂不满足升级条件，请检查设备状态后重试。"
+  }
+
+  fileprivate static func nonEmpty(_ value: Any?) -> String? {
+    guard let text = value as? String else { return nil }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
+  /// 旧接口 `firmwareUpgradeProgress` 的 progress 没有文档口径。按 0–1 乘 100 时，现场首个进度就成了
+  /// 100%（≥98 即「固件安装中」），之后的值越界被丢，界面一直停在安装中——说明给的是 0–100。
+  /// 按 0–100 取；只有出现 0 与 1 之间的小数才当比例换算。越界返回 nil（不改进度）。
+  fileprivate static func legacyOtaPercent(_ progress: Double) -> Int? {
+    guard progress.isFinite, progress >= 0 else { return nil }
+    let value = progress > 0 && progress < 1 ? progress * 100 : progress
+    let percent = Int(value.rounded())
+    return (0...100).contains(percent) ? percent : nil
   }
 
   /// OTA 原始日志：转给 Dart 写进手机上的 OTA 调试文件（`OtaDebugLog`，2026-10-26）。
@@ -963,6 +1110,10 @@ final class FlowerpotTuyaBridge: NSObject {
     watched.removeAll()
     upgrading.values.forEach { $0.delegate = nil }
     upgrading.removeAll()
+    otaPolls.values.forEach { $0.invalidate() }
+    otaPolls.removeAll()
+    otaComponents.removeAll()
+    otaObservedRunning.removeAll()
   }
 
   /// DP ids arrive as dictionary keys of either type depending on the
@@ -1074,8 +1225,17 @@ extension FlowerpotTuyaBridge: ThingSmartDeviceDelegate {
   // 只会静默不回调，不会编译失败，届时版本号仍由 deviceInfoUpdate 兜底刷新。
   func device(_ device: ThingSmartDevice, firmwareUpgradeProgress type: Int, progress: Double) {
     guard let id = device.deviceModel.devId else { return }
-    otaLog(id, "delegate firmwareUpgradeProgress type=\(type) progress=\(progress)")
-    emitOta(id, "running", percent: Int((progress * 100).rounded()))
+    let percent = FlowerpotTuyaBridge.legacyOtaPercent(progress)
+    otaLog(id, "delegate firmwareUpgradeProgress type=\(type) progress=\(progress) → \(percent.map { "\($0)%" } ?? "无效，不转")")
+    guard let percent else { return }
+    emitOta(id, "running", percent: percent)
+  }
+
+  /// 新版升级状态回调（`startFirmwareUpgrade:` 配套，2026-12-02 起发起升级走它），阶段与 0–100 进度，
+  /// 与 Android `firmwareUpgradeStatus` 同一套映射，见 `reportOtaStatus`。
+  func device(_ device: ThingSmartDevice, otaUpdateStatusChanged statusModel: ThingSmartFirmwareUpgradeStatusModel) {
+    guard let id = device.deviceModel.devId else { return }
+    DispatchQueue.main.async { [weak self] in self?.reportOtaStatus(id, statusModel, snapshot: false) }
   }
 
   func deviceFirmwareUpgradeSuccess(_ device: ThingSmartDevice, type: Int) {
@@ -1093,15 +1253,21 @@ extension FlowerpotTuyaBridge: ThingSmartDeviceDelegate {
     DispatchQueue.main.async { [weak self] in self?.releaseOta(id) }
   }
 
-  private func emitOta(
+  /// 与 Android emitOta 同一形状：`{status, percent?, message?, stage?, code?}`，
+  /// stage 为涂鸦升级阶段码（Dart `OtaStage.fromTuya`），code 为失败码。
+  fileprivate func emitOta(
     _ deviceId: String,
     _ status: String,
     percent: Int? = nil,
-    message: String? = nil
+    message: String? = nil,
+    stage: Int? = nil,
+    code: String? = nil
   ) {
     var ota: [String: Any] = ["status": status]
     if let percent { ota["percent"] = percent }
     if let message { ota["message"] = message }
+    if let stage { ota["stage"] = stage }
+    if let code { ota["code"] = code }
     emit(["deviceId": deviceId, "ota": ota])
   }
 }

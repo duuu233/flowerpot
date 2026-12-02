@@ -1264,6 +1264,72 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('DP18 离线前的「信号丢失」：离线不显示，重新上线后等设备重报 DP18 再按新值显示', (
+    tester,
+  ) async {
+    final repository = await _pumpMowerHome(tester, <int, Object?>{
+      MowerDp.fault: 1 << 5,
+    });
+    const bar = Key('mower-safety-notice');
+    Finder signalLost() =>
+        find.descendant(of: find.byKey(bar), matching: find.text('信号丢失'));
+    Future<void> dismiss() async {
+      await tester.tap(find.text('我知道了'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+    }
+
+    // 没接边界线：在线报第 5 位
+    expect(signalLost(), findsOneWidget);
+    expect(find.text('设备告警'), findsOneWidget);
+    await dismiss();
+
+    // 关机离线：DP18 停在离线前的值，不再显示
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower().copyWith(online: false)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(bar), findsNothing);
+
+    // 接好线开机上线，设备还没重报 DP18：SDK 设备模型里仍是旧值，3 秒兜底现读后也不显示
+    repository.pushDeviceUpdate(DeviceUpdate.changed(_mower()));
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(find.byKey(bar), findsNothing);
+    expect(find.text('设备告警'), findsNothing);
+
+    // 设备重报 DP18=0：正常，黄条仍隐藏
+    repository.rawDpsByDevice[_mowerId]![MowerDp.fault] = 0;
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower(), changedDps: <int>{MowerDp.fault}),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(bar), findsNothing);
+
+    // 再断一次，线仍没接好：开机连云的上报比上线回调先到，上线后照常显示并弹告警
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower().copyWith(online: false)),
+    );
+    await tester.pumpAndSettle();
+    repository.rawDpsByDevice[_mowerId]![MowerDp.fault] = 1 << 5;
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(
+        _mower().copyWith(online: false),
+        changedDps: <int>{MowerDp.fault},
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(bar), findsNothing);
+    repository.pushDeviceUpdate(DeviceUpdate.changed(_mower()));
+    await tester.pumpAndSettle();
+    expect(signalLost(), findsOneWidget);
+    expect(find.text('设备告警'), findsOneWidget);
+    await dismiss();
+
+    MowerDevice.instance.resetForTest();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('DP113 非在桩关机：状态写「已关机」，黄条换成关机提示，按钮全部置灰，不弹设备告警', (tester) async {
     final repository = await _pumpMowerHome(tester, <int, Object?>{
       MowerDp.fault: 0,

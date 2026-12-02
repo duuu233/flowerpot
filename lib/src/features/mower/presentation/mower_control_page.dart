@@ -25,7 +25,7 @@ import 'widgets/mower_start_dialog.dart';
 /// | --- | --- |
 /// | 电量环 | DP13 battery_percentage（充电态看 DP117） |
 /// | 状态胶囊 | DP5 status（2026-10-30 起后面不再跟倒计时） |
-/// | 黄色提醒 | DP18 fault（位图 → 文案，见 [MowerFault.messages]）；没有故障时显示实时提醒：DP111 抬起位 / DP120 事件码 44·144 → 已抬起 / 已落地，DP5=12 → 正在脱困（[MowerDevice.liveNotice]） |
+/// | 黄色提醒 | DP18 fault（位图 → 文案，见 [MowerFault.messages]；离线及离线后设备未重报 DP18 时不显示，见 [MowerDevice.visibleFaultBitmap]）；没有故障时显示实时提醒：DP111 抬起位 / DP120 事件码 44·144 → 已抬起 / 已落地，DP5=12 → 正在脱困（[MowerDevice.liveNotice]） |
 /// | 今日计划 / 手动计划 | 倒计时为 0 或 DP121 t≠2：今日计划，DP101 mow_schedule 解析出来的今天那一组（**不存数据库**）；倒计时 > 0 且 DP121 t=2：手动计划，起止取 DP121 st / et。右侧工作时间倒计时：DP119 下发后先转圈等 DP121，之后按 DP121 剩余显示，剩余为 0 或无计划隐藏（[MowerDevice.visibleWorkEndsAt]） |
 /// | 停止 / 继续 | DP2 switch_go |
 /// | 自动 / 定点 / 回归 | DP3 mode = smart / spot / goto_charge |
@@ -131,8 +131,9 @@ class _MowerControlPageState extends State<MowerControlPage> {
       return;
     }
     // 已关机（DP113）：关机前留下的故障位不弹，开机后按新上报再判。
+    // 离线、或离线后重新上线但设备还没重报 DP18：离线前的旧故障不弹（2026-12-02）。
     if (_device.shutdown) return;
-    final bitmap = _device.faultBitmap;
+    final bitmap = _device.visibleFaultBitmap;
     if (bitmap == null) return;
     final active = MowerFault.activeBits(bitmap).toSet();
     _faultShown.retainAll(active);
@@ -448,9 +449,11 @@ class _MowerControlPageState extends State<MowerControlPage> {
                 // 已关机（DP113）时这一条换成关机提示，顶掉故障文案。
                 // 没有故障时显示实时提醒（设备已抬起 / 已落地、正在脱困，2026-10-22）；
                 // 故障照旧优先，抬起超时报的 DP18 抬起故障按原规则显示并弹框。
+                // 离线时、离线后重新上线但设备还没重报 DP18 时，不显示离线前的旧故障（2026-12-02：
+                // 没接边界线报「信号丢失」，关机接好线再开机仍显示「信号丢失」）。
                 final notice = _device.shutdown
                     ? _shutdownNotice
-                    : _device.faultMessage ?? _device.liveNotice;
+                    : _device.visibleFaultMessage ?? _device.liveNotice;
                 final lower = <Widget>[
                   if (notice != null) ...<Widget>[
                     _NoticeBar(fault: notice),
