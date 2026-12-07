@@ -115,9 +115,9 @@ abstract final class MowerPlanAxis {
 
 // ⚠️ 区域（`MowerZone` / `MowerDemoZones`）、时区（`MowerDemoTimeZones`）、
 // 语言（`MowerDemoLanguages`）三块静态数据 2026-09-18 接 DP 之后**已删**：
-// 它们现在由功能点表给——分别是 `MowerZoneConfig`（DP103）、`MowerTimezone`（DP107 的
-// 25 个枚举）、`MowerLanguage`（DP109 的 18 个枚举），见 `mower_dp.dart`。
-// 稿子上那几个中文时区/语言名留在 `MowerTimezone._cities` 与 `MowerLanguage.label` 里。
+// 区域、语言由功能点表给——`MowerZoneConfig`（DP103）、`MowerLanguage`（DP109 的 18 个枚举），
+// 见 `mower_dp.dart`；语言名留在 `MowerLanguage.label` 里。时区原是 DP107 的 25 个枚举
+// （`MowerTimezone`），2026-12-07 起时区随 DP121 下发、按手机自动取，时区表已删（`mower_time_sync.dart`）。
 
 /// 割草机那套图里用到的、[AppColors] 里没有的颜色。
 ///

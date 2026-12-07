@@ -486,6 +486,7 @@ private class TuyaSdkBridge(private val activity: FlutterActivity) {
                 "startPushListen" -> startPushListen(result)
                 "deviceLinkState" -> deviceLinkState(call, result)
                 "requestWifiSignal" -> requestWifiSignal(call, result)
+                "queryDps" -> queryDps(call, result)
                 "deviceProductName" -> deviceProductName(call, result)
                 "bleConnectDevice" -> bleConnectDevice(call, result)
                 "bleReadRssi" -> bleReadRssi(call, result)
@@ -3344,6 +3345,69 @@ private class TuyaSdkBridge(private val activity: FlutterActivity) {
         Handler(Looper.getMainLooper()).postDelayed({
             reply(mapOf("ok" to false, "code" to "timeout", "message" to "${timeoutMs}ms 没有回应"))
         }, timeoutMs)
+    }
+
+    /**
+     * 主动查询 DP（0x08，2026-12-07 割草机时间同步：打开 / 回前台先请设备上报 DP121）。
+     *
+     * 涂鸦 `IThingDevice.getDpList(List<String>, IResultCallback)`（多条）/ `getDp(String, IResultCallback)`
+     * （单条），7.5.1 解包确认都有：经云端 / 局域网给设备发查询，设备回报后走 `IDevListener.onDpUpdate`，
+     * 和实时上报同一条路到 Dart。回调只说明查询发没发出去，不带 DP 值。
+     * 按方法名反射取，这一版 SDK 没有就回 `unsupported`；8 秒没有回调按 `timeout` 回，Dart 不会一直等。
+     */
+    private fun queryDps(call: MethodCall, result: MethodChannel.Result) {
+        val id = call.argument<String>("deviceId").orEmpty()
+        val dpIds = call.argument<List<Any?>>("dps").orEmpty().mapNotNull { it?.toString() }
+        val cached = watched[id]
+        val device = cached ?: runCatching { invokeStatic(sdkClass(), "newDeviceInstance", id) }.getOrNull()
+        if (device == null) {
+            success(result, mapOf("ok" to false, "code" to "no_instance", "message" to "拿不到设备实例"))
+            return
+        }
+        val done = AtomicBoolean(false)
+        fun reply(value: Map<String, Any?>) {
+            if (!done.compareAndSet(false, true)) return
+            if (cached == null) runCatching { invoke(device, "onDestroy") }
+            success(result, value)
+        }
+        if (dpIds.isEmpty()) {
+            reply(mapOf("ok" to false, "code" to "bad_args", "message" to "没有要查询的 DP"))
+            return
+        }
+        val method: String
+        val argument: Any
+        when {
+            optionalCallbackMethod(device.javaClass, "getDpList", arrayOf<Any?>(dpIds)) != null -> {
+                method = "getDpList"
+                argument = dpIds
+            }
+            dpIds.size == 1 &&
+                optionalCallbackMethod(device.javaClass, "getDp", arrayOf<Any?>(dpIds[0])) != null -> {
+                method = "getDp"
+                argument = dpIds[0]
+            }
+            else -> {
+                reply(mapOf("ok" to false, "code" to "unsupported", "message" to "SDK 没有 getDpList / getDp"))
+                return
+            }
+        }
+        try {
+            invokeWithCallback(
+                device,
+                method,
+                argument,
+                onSuccess = { reply(mapOf("ok" to true, "via" to method)) },
+                onError = { code, message ->
+                    reply(mapOf("ok" to false, "code" to code, "message" to message, "via" to method))
+                },
+            )
+        } catch (throwable: Throwable) {
+            reply(mapOf("ok" to false, "code" to "invoke_failed", "message" to "${throwable.cause ?: throwable}"))
+            return
+        }
+        Handler(Looper.getMainLooper()).postDelayed({
+            reply(mapOf("ok" to false, "code" to "timeout", "message" to "$method 8 秒没有回调"))
+        }, 8_000L)
     }
 
     /** 推送回调里的对象 → 能过 MethodChannel 的 map（基本类型包成 `value`）。 */

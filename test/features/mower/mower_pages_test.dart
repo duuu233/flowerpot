@@ -71,16 +71,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('device-offline-read-only')), findsNothing);
       final nav = tester.state<NavigatorState>(find.byType(Navigator));
-      for (final route in [
-        AppRoutes.mowerZones,
-        AppRoutes.mowerRain,
-        AppRoutes.mowerTimeSync,
-        AppRoutes.mowerLanguage,
+      // 时间同步页 2026-12-07 起没有「保存」，底部是「立即同步」（下发 DP121）。
+      for (final (route, label) in [
+        (AppRoutes.mowerZones, '保存'),
+        (AppRoutes.mowerRain, '保存'),
+        (AppRoutes.mowerTimeSync, '立即同步'),
+        (AppRoutes.mowerLanguage, '保存'),
       ]) {
         unawaited(nav.pushNamed(route));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('device-offline-read-only')), findsNothing);
-        final save = find.text('保存');
+        final save = find.text(label);
         await tester.ensureVisible(save);
         await tester.pumpAndSettle();
         await tester.tap(save);

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flowerpot/src/features/mower/mower_device.dart';
 import 'package:flowerpot/src/features/mower/mower_dp.dart';
+import 'package:flowerpot/src/features/mower/mower_time_sync.dart';
 import 'package:flowerpot/src/state.dart';
 import 'package:flowerpot/src/tuya/tuya_models.dart';
 import 'package:flowerpot/src/tuya/tuya_raw.dart';
@@ -107,10 +108,6 @@ void main() {
       MowerDp.rainDelaySwitch: true,
       MowerDp.rainDetectEnable: false,
       MowerDp.rainDelay: 30,
-      MowerDp.timeSyncEnable: true,
-      MowerDp.timezone: 'UTCB9',
-      MowerDp.dstEnable: true,
-      MowerDp.deviceTime: '1790000000',
       MowerDp.language: 'german',
       MowerDp.operatingTime: 18,
     };
@@ -137,10 +134,6 @@ void main() {
     expect(device.rainDelaySwitch, isTrue);
     expect(device.rainDetectEnable, isFalse);
     expect(device.rainDelayMinutes, 30);
-    expect(device.timeSyncEnable, isTrue);
-    expect(device.timezoneIndex, MowerTimezone.zeroIndex + 9);
-    expect(device.dstEnable, isTrue);
-    expect(device.deviceTimeUtcSeconds, '1790000000');
     expect(device.language, MowerLanguage.german);
     expect(device.operatingTimeHours, 18);
     device.resetForTest();
@@ -193,6 +186,122 @@ void main() {
     MowerDevice.instance.resetForTest();
   });
 
+  testWidgets('时间同步：对时只发 DP121（dst 固定 255），DP115 成功后再查一次 DP121', (tester) async {
+    final repository = _MowerRepository()
+      ..rawDpsByDevice[_mowerId] = <int, Object?>{
+        MowerDp.scheduleCurrent:
+            '{"st":0,"et":0,"t":0,"now":1790000000,"tz":60,"dst":0}',
+      };
+    final state = await _state(repository);
+    final device = MowerDevice.instance;
+    await device.bind(state, owner: _owner, deviceId: _mowerId);
+    // 快照里的 DP121 只给偏移，不算对时比较用的新鲜帧。
+    expect(device.machineOffsetMinutes, 60);
+    expect(device.clockFrame, isNull);
+    device.clock = () =>
+        DateTime.fromMillisecondsSinceEpoch(1790000600 * 1000, isUtc: true);
+
+    final pending = device.syncClock(
+      state,
+      setNow: true,
+      timezoneMinutes: 480,
+      reason: '用例',
+    );
+    await tester.pump();
+    await tester.pump();
+    final sent = repository.publishedDps.single.$2;
+    expect(sent.keys.single, MowerDp.scheduleCurrent);
+    expect(
+      sent[MowerDp.scheduleCurrent],
+      '{"st":0,"et":0,"t":0,"now":1790000600,"tz":480,"dst":255}',
+    );
+
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(
+        _mower(),
+        changedDps: <int>{MowerDp.commandResults},
+        reportedDps: <int, Object?>{
+          MowerDp.commandResults: '{"code":0,"seq":7,"dp":121}',
+        },
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    final result = await pending;
+    expect(result.status, MowerClockSyncStatus.accepted);
+    await tester.pump();
+    expect(repository.queriedDps.last.$1, _mowerId);
+    expect(repository.queriedDps.last.$2, <int>[MowerDp.scheduleCurrent]);
+    device.resetForTest();
+  });
+
+  testWidgets('时间同步：DP115 拒绝（0x12 OTA 忙）按拒绝码给文案', (tester) async {
+    final repository = _MowerRepository()
+      ..rawDpsByDevice[_mowerId] = <int, Object?>{};
+    final state = await _state(repository);
+    final device = MowerDevice.instance;
+    await device.bind(state, owner: _owner, deviceId: _mowerId);
+
+    final pending = device.syncClock(state, setNow: true, reason: '用例');
+    await tester.pump();
+    await tester.pump();
+    expect(
+      repository.publishedDps.single.$2[MowerDp.scheduleCurrent],
+      contains('"tz":32767,"dst":255'),
+    );
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(
+        _mower(),
+        changedDps: <int>{MowerDp.commandResults},
+        reportedDps: <int, Object?>{
+          MowerDp.commandResults: '{"code":18,"seq":3,"dp":121}',
+        },
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    final result = await pending;
+    expect(result.status, MowerClockSyncStatus.rejected);
+    expect(result.rejectionMessage, '固件升级中，暂不接受操作');
+    device.resetForTest();
+  });
+
+  testWidgets('时间同步：0x08 查询走仓库；只有实时上报的 DP121 记为对时帧', (tester) async {
+    final repository = _MowerRepository()
+      ..rawDpsByDevice[_mowerId] = <int, Object?>{
+        MowerDp.scheduleCurrent:
+            '{"st":0,"et":0,"t":0,"now":1790000000,"tz":60,"dst":0}',
+      };
+    final state = await _state(repository);
+    final device = MowerDevice.instance;
+    await device.bind(state, owner: _owner, deviceId: _mowerId);
+    final receivedAt = DateTime.utc(2026, 12, 7, 10);
+    device.clock = () => receivedAt;
+
+    expect(await device.queryClock(state, reason: '用例'), isTrue);
+    expect(repository.queriedDps.single.$2, <int>[MowerDp.scheduleCurrent]);
+    expect(device.clockFrame, isNull);
+
+    const live = '{"st":0,"et":0,"t":0,"now":1796637000,"tz":60,"dst":0}';
+    repository.rawDpsByDevice[_mowerId]![MowerDp.scheduleCurrent] = live;
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(
+        _mower(),
+        changedDps: <int>{MowerDp.scheduleCurrent},
+        reportedDps: <int, Object?>{MowerDp.scheduleCurrent: live},
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(device.clockFrame?.deviceNowSeconds, 1796637000);
+    expect(device.clockFrameAt, receivedAt);
+    expect(device.currentPlan?.deviceNowSeconds, 1796637000);
+
+    repository.queryDpsSucceeds = false;
+    expect(await device.queryClock(state, reason: '用例'), isFalse);
+    device.resetForTest();
+  });
+
   testWidgets('真机下发：经 SDK 发给这台设备；raw 型发十六进制串；多条按调用顺序发', (tester) async {
     final repository = _MowerRepository()
       ..rawDpsByDevice[_mowerId] = <int, Object?>{};
@@ -201,7 +310,7 @@ void main() {
     await device.bind(state, owner: _owner, deviceId: _mowerId);
 
     device.setMode(state, MowerMode.smart);
-    device.setTimeSync(state, enable: true, timezoneIndex: 20, dst: false);
+    device.setLanguage(state, MowerLanguage.french);
     const zones = <MowerZoneConfig>[
       MowerZoneConfig(index: 1, percent: 50, meters: 20),
     ];
@@ -212,15 +321,11 @@ void main() {
     expect(sent.every((entry) => entry.$1 == _mowerId), isTrue);
     expect(sent.map((entry) => entry.$2.keys.single).toList(), <int>[
       MowerDp.mode,
-      // 时间同步 V2.2 §9.6 的顺序：106 → 107 → 108 → 114
-      MowerDp.timeSyncEnable,
-      MowerDp.timezone,
-      MowerDp.dstEnable,
-      MowerDp.deviceTime,
+      MowerDp.language,
       MowerDp.zoneConfig,
     ]);
     expect(sent[0].$2[MowerDp.mode], 'smart');
-    expect(sent[2].$2[MowerDp.timezone], 'UTCB8');
+    expect(sent[1].$2[MowerDp.language], 'french');
     expect(
       sent.last.$2[MowerDp.zoneConfig],
       TuyaRaw.hex(MowerZoneCodec.encode(zones)),

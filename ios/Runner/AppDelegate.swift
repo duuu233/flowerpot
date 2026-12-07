@@ -205,6 +205,8 @@ final class FlowerpotTuyaBridge: NSObject {
     case "deviceLinkState": deviceLinkState(args, result)
     case "bleConnectDevice": bleConnectDevice(args, result)
     case "publishDpsWithMode": publishDpsWithMode(args, result)
+    // 割草机时间同步：打开 / 回前台先请设备上报 DP121（0x08 主动查询，2026-12-07）。
+    case "queryDps": queryDps(args, result)
     // 消息通知页按设备取消息。Android 是 getMessageListByMsgSrcId，iOS 是
     // ThingSmartMessage.fetchEncryptMessageDetailListWithListRequestModel。
     case "deviceMessages": deviceMessages(args, result)
@@ -555,6 +557,64 @@ final class FlowerpotTuyaBridge: NSObject {
       _ = device
       self.fail(result, error)
     })
+  }
+
+  /// 主动查询 DP（0x08，2026-12-07 割草机时间同步：打开 / 回前台先请设备上报 DP121）。
+  ///
+  /// 涂鸦 `-[ThingSmartDevice getInitiativeQueryDpsInfoWithDpsArray:success:failure:]`：请设备立刻上报这几条
+  /// DP，回报走 `device:dpsUpdate:`，和实时上报同一条路到 Dart；成功回调只说明查询发出去了，不带 DP 值。
+  /// 返回结构同 Android：`{ok, code?, message?, via?}`。
+  /// 按 selector 运行时调用（同本文件读 SDK 属性的做法）：这一版 SDK 没有这个方法时回 `unsupported`，
+  /// 不影响编译；8 秒没有回调按 `timeout` 回。成功回调只当无参 block 用，SDK 带不带参数都安全。
+  private func queryDps(_ args: [String: Any], _ result: @escaping FlutterResult) {
+    guard let id = args["deviceId"] as? String,
+          let device = watched[id] ?? ThingSmartDevice(deviceId: id) else {
+      result(["ok": false, "code": "no_instance", "message": "拿不到设备实例"])
+      return
+    }
+    let dpIds = (args["dps"] as? [Any] ?? []).map { "\($0)" }
+    if dpIds.isEmpty {
+      result(["ok": false, "code": "bad_args", "message": "没有要查询的 DP"])
+      return
+    }
+    let selector = NSSelectorFromString("getInitiativeQueryDpsInfoWithDpsArray:success:failure:")
+    guard device.responds(to: selector) else {
+      result(["ok": false, "code": "unsupported", "message": "SDK 没有 getInitiativeQueryDpsInfoWithDpsArray"])
+      return
+    }
+    typealias QueryDps = @convention(c) (
+      AnyObject,
+      Selector,
+      NSArray,
+      @escaping @convention(block) () -> Void,
+      @escaping @convention(block) (NSError?) -> Void
+    ) -> Void
+    let query = unsafeBitCast(device.method(for: selector), to: QueryDps.self)
+    var replied = false
+    let reply: ([String: Any]) -> Void = { value in
+      guard !replied else { return }
+      replied = true
+      result(value)
+    }
+    let via = "getInitiativeQueryDpsInfoWithDpsArray"
+    // 闭包捕获 device：临时实例不在 watched 里时，回调回来之前别被释放。
+    query(device, selector, dpIds as NSArray, { [device] in
+      _ = device
+      DispatchQueue.main.async { reply(["ok": true, "via": via]) }
+    }, { [device] error in
+      _ = device
+      DispatchQueue.main.async {
+        reply([
+          "ok": false,
+          "code": error.map { String($0.code) } ?? "sdk_error",
+          "message": error?.localizedDescription ?? "查询失败",
+          "via": via,
+        ])
+      }
+    })
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+      reply(["ok": false, "code": "timeout", "message": "\(via) 8 秒没有回调", "via": via])
+    }
   }
 
   /// 设备各通道在不在线，返回结构同 Android（`ble` / `wifi` 两个结论 + 各分量原值）。

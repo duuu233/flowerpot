@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../../design_system/design_system.dart';
+import '../../mower_time_sync.dart';
 
 /// 启动类动作每次确认，不持久化或缓存用户的确认结果。
 Future<bool> showMowerSafetyDialog(BuildContext context) async {
@@ -18,8 +19,11 @@ Future<bool> showMowerSafetyDialog(BuildContext context) async {
 }
 
 /// DP119 只接受整小时；向下取整保证作业不超过当天 18:00。
+///
+/// [now] 是机器本地时间（2026-12-07 起，见 `MowerClock.wallOf`；标成 UTC 的墙上时间也认），
+/// 18:00 指机器当天的 18:00。
 int mowerStartMaxHours(DateTime now) {
-  final deadline = DateTime(now.year, now.month, now.day, 18);
+  final deadline = MowerClock.atHour(now, 18);
   return deadline.difference(now).inHours.clamp(0, 24);
 }
 

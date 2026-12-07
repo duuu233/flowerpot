@@ -287,6 +287,14 @@ abstract class TuyaRepository {
   /// 读已连蓝牙的信号强度（dBm，涂鸦 `readBleRssi`）。返回 `{ok: bool, rssi: int?, source}`。
   Future<Map<String, Object?>> readDeviceBleRssi(String deviceId);
 
+  /// 主动查询 DP（2026-12-07 割草机时间同步：打开 / 回前台先 0x08 刷新 DP121）。
+  ///
+  /// 经涂鸦 SDK 请设备立刻上报这几条 DP（Android `IThingDevice.getDpList` / `getDp`，iOS
+  /// `getInitiativeQueryDpsInfoWithDpsArray`）。**查询结果不在返回值里**：设备回报后和实时上报走同一条
+  /// 路（`deviceUpdates`）。返回只说明查询发没发出去：`{ok: bool, code?, message?, via?}`；
+  /// 没接的平台回 `{ok: false, code: 'unsupported'}`。永远不抛错。
+  Future<Map<String, Object?>> queryDps(String deviceId, List<int> dps);
+
   /// 已绑定设备的**涂鸦产品名称**（更多设备信息「设备型号」，不是昵称）。返回 `{name?, code?, message?}`，永远不抛错。
   Future<Map<String, Object?>> deviceProductName(String deviceId);
 
@@ -1310,6 +1318,29 @@ class MethodChannelTuyaRepository implements TuyaRepository {
   @override
   Future<Map<String, Object?>> readDeviceBleRssi(String deviceId) =>
       _mapCall('bleReadRssi', <String, Object?>{'deviceId': deviceId});
+
+  @override
+  Future<Map<String, Object?>> queryDps(String deviceId, List<int> dps) async {
+    final result = await _mapCall('queryDps', <String, Object?>{
+      'deviceId': deviceId,
+      'dps': <String>[for (final dp in dps) '$dp'],
+    });
+    if (result['unsupported'] == true) {
+      return <String, Object?>{
+        'ok': false,
+        'code': 'unsupported',
+        'message': '本端未接入 queryDps',
+      };
+    }
+    if (!result.containsKey('ok')) {
+      return <String, Object?>{
+        'ok': false,
+        'code': 'native_error',
+        'message': (result['diagnostic'] as List?)?.join('；') ?? '原生侧没有回结果',
+      };
+    }
+    return result;
+  }
 
   @override
   Future<Map<String, Object?>> deviceProductName(String deviceId) =>

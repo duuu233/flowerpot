@@ -660,6 +660,18 @@ class MockTuyaRepository implements TuyaRepository {
   Future<Map<String, Object?>> readDeviceBleRssi(String deviceId) async =>
       <String, Object?>{'ok': bleLinked, 'rssi': bleLinked ? bleRssi : null};
 
+  /// [queryDps] 每次查的设备与 DP（按顺序）；[queryDpsSucceeds] 控制回不回 ok。
+  final List<(String, List<int>)> queriedDps = <(String, List<int>)>[];
+  bool queryDpsSucceeds = true;
+
+  @override
+  Future<Map<String, Object?>> queryDps(String deviceId, List<int> dps) async {
+    queriedDps.add((deviceId, List<int>.of(dps)));
+    return queryDpsSucceeds
+        ? <String, Object?>{'ok': true, 'via': 'mock'}
+        : <String, Object?>{'ok': false, 'code': 'mock_failed'};
+  }
+
   final StreamController<Map<String, Object?>> _pushMessages =
       StreamController<Map<String, Object?>>.broadcast();
 

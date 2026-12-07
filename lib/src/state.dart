@@ -1976,6 +1976,23 @@ class FlowerpotState extends ChangeNotifier {
         return const ActionResult(true, '指令已发送');
       });
 
+  /// 割草机：请设备立刻上报这几条 DP（0x08 查询，2026-12-07 时间同步打开 / 回前台先刷新 DP121）。
+  /// 结果随后经 [mowerReports] 到达；这里只回查询发没发出去（`{ok, code?, message?}`），不抛错。
+  /// SDK 判离线时不查。
+  Future<Map<String, Object?>> queryMowerDps(
+    String deviceId,
+    List<int> dps,
+  ) async {
+    if (!isDeviceOnline(deviceId)) {
+      return <String, Object?>{
+        'ok': false,
+        'code': 'device_offline',
+        'message': '设备已离线',
+      };
+    }
+    return _repository.queryDps(deviceId, dps);
+  }
+
   /// 割草机的 DP 上报：哪台设备、这条报文带了哪几个 DP（设备快照另由 [mowerDps] 取）。
   ///
   /// 割草机的上报**不进**花盆那条处理（植物、历史曲线、引导窗），只从这里分发出去。

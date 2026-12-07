@@ -275,13 +275,6 @@ void main() {
       );
     });
 
-    test('DP107 时区：20 = UTC+8', () {
-      expect(MowerTimezone.codeOf(20), 'UTCB8');
-      expect(MowerTimezone.codeOf(12), 'UTCB0');
-      expect(MowerTimezone.codeOf(0), 'UTCA12');
-      expect(MowerTimezone.fromDeviceOffset(const Duration(hours: 8)), 20);
-    });
-
     test('DP109 没有中文，简中手机落到 english', () {
       expect(MowerLanguage.forLocale('zh'), MowerLanguage.english);
       expect(MowerLanguage.forLocale('de'), MowerLanguage.german);
@@ -323,18 +316,6 @@ void main() {
       expect(decoded, hasLength(5));
       expect(decoded[0].percent, 50);
       expect(decoded.skip(1).every((zone) => zone.percent == 0), isTrue);
-    });
-
-    test('DP107 时区：UTCB 是正偏移、UTCA 是负偏移，和 codeOf 互逆', () {
-      expect(MowerTimezone.indexOfCode('UTCB8'), MowerTimezone.zeroIndex + 8);
-      expect(MowerTimezone.indexOfCode('UTCA5'), MowerTimezone.zeroIndex - 5);
-      expect(MowerTimezone.indexOfCode('UTCB0'), MowerTimezone.zeroIndex);
-      for (var index = 0; index < MowerTimezone.count; index++) {
-        expect(MowerTimezone.indexOfCode(MowerTimezone.codeOf(index)), index);
-      }
-      expect(MowerTimezone.indexOfCode('UTCB13'), isNull);
-      expect(MowerTimezone.indexOfCode('beijing'), isNull);
-      expect(MowerTimezone.indexOfCode(20), 20, reason: '个别桥接直接报序号');
     });
 
     test('枚举型 DP：认字符串，也认序号；认不出返回 null', () {

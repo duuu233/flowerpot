@@ -53,8 +53,9 @@ abstract final class MowerDp {
   /// 回充原因以 DP5 的 4 / 13 / 14 为准，45 / 46 只是积水 / 低电告警通知。
   static const int alarmEvent = 120;
 
-  /// string ro：机器当前计划 JSON `{"st","et","now"}`（V3.0 §3.8，2026-10-26 新增），
-  /// 工作时间倒计时的唯一来源，解析见 `MowerCurrentPlan`。
+  /// string：机器当前计划 JSON（V3.0 §3.8，2026-10-26 新增），工作时间倒计时的唯一来源，解析见
+  /// `MowerCurrentPlan`。2026-12-07 起（时间同步 V2.1 + 固件回复 V2）**双向**：上报加 `tz` / `dst`，
+  /// App 对时也下发它（`MowerClockCommand`），涂鸦平台该 DP 需为可下发可上报。
   static const int scheduleCurrent = 121;
 
   /// bool ro：关机上报（V2.5 §4.7 / §9.9）。true = **非在桩**关机，设备连发约 9 次（100 ms 间隔）
@@ -89,17 +90,8 @@ abstract final class MowerDp {
   static const int rainDelay = 105;
 
   // ── 时间 ────────────────────────────────────────────────
-  /// bool rw：时间自动同步。⚠️ 关闭时 [deviceTime] 下发会被设备拒绝。
-  static const int timeSyncEnable = 106;
-
-  /// enum rw：时区，见 [MowerTimezone]（25 值，序号 20 = UTC+8）。
-  static const int timezone = 107;
-
-  /// bool rw：夏令时开关。
-  static const int dstEnable = 108;
-
-  /// string rw：设备时间，**10 位 UTC 秒级时间戳字符串**。
-  static const int deviceTime = 114;
+  // 原 DP106 time_sync_enable / 107 timezone / 108 dst_enable / 114 device_time 已不用（2026-12-07，
+  // 时间同步 V2.1 + 固件回复 V2）：时间、时区由 DP121 下发，夏令时机器自动；平台待试点设备升级后删除。
 
   // ── 维护 ────────────────────────────────────────────────
   /// enum rw：机器语言，见 [MowerLanguage]（18 值）。
@@ -129,12 +121,8 @@ abstract final class MowerDp {
     zoneConfig: 'zone_config',
     rainDetectEnable: 'rain_detect_enable',
     rainDelay: 'rain_delay',
-    timeSyncEnable: 'time_sync_enable',
-    timezone: 'timezone',
-    dstEnable: 'dst_enable',
     language: 'language',
     faultAlarm: 'fault_alarm',
-    deviceTime: 'device_time',
     otaStatus: 'ota_status',
     fwVersion: 'fw_version',
     chargingStatus: 'charging',
@@ -309,78 +297,6 @@ abstract final class MowerFault {
     for (var bit = 0; bit < 13; bit++)
       if (bitmap & (1 << bit) != 0) identifiers[bit] ?? 'bit$bit',
   ];
-}
-
-/// DP107 时区（25 值，序号即传输值，0=UTC-12 … 12=UTC±0 … 24=UTC+12）。
-///
-/// ⚠️ 命名里的 A/B 不是"上午/下午"：`UTCA` 是负偏移、`UTCB` 是正偏移，
-/// 所以 `UTCB8`（序号 20）才是 UTC+8。
-abstract final class MowerTimezone {
-  static const int count = 25;
-
-  /// UTC±0 在枚举里的序号；偏移 = 序号 − 12。
-  static const int zeroIndex = 12;
-
-  /// 序号 → 涂鸦枚举字符串。
-  static String codeOf(int index) {
-    final offset = index - zeroIndex;
-    return offset < 0 ? 'UTCA${-offset}' : 'UTCB$offset';
-  }
-
-  /// 序号 → 界面文案。城市名是**端上本地的一份**（时区表不来自设备，
-  /// 2026-09-18 产品：没开自动设置时用前端缓存的时区数据让用户选）。
-  static String labelOf(int index) {
-    final offset = index - zeroIndex;
-    final sign = offset < 0 ? '-' : '+';
-    final hours = offset.abs().toString().padLeft(2, '0');
-    final city = _cities[index] ?? '';
-    return city.isEmpty ? '(UTC$sign$hours:00)' : '(UTC$sign$hours:00) $city';
-  }
-
-  /// 设备上报的枚举字符串（`UTCB8`、`UTCA5`）→ 序号；认不出返回 null。
-  /// 个别桥接会直接报枚举序号（int），一并认。
-  static int? indexOfCode(Object? value) {
-    if (value is int) return value >= 0 && value < count ? value : null;
-    final match = RegExp(r'^UTC([AB])(\d{1,2})$').firstMatch('$value'.trim());
-    if (match == null) return null;
-    final hours = int.parse(match.group(2)!);
-    final index = match.group(1) == 'A' ? zeroIndex - hours : zeroIndex + hours;
-    return index >= 0 && index < count ? index : null;
-  }
-
-  /// 手机当前时区对应的枚举序号（不足一小时的偏移按就近整小时取）。
-  static int fromDeviceOffset(Duration offset) {
-    final hours = (offset.inMinutes / 60).round();
-    return (hours + zeroIndex).clamp(0, count - 1);
-  }
-
-  static const Map<int, String> _cities = <int, String>{
-    0: '国际日期变更线西',
-    1: '中途岛、萨摩亚',
-    2: '夏威夷',
-    3: '阿拉斯加',
-    4: '洛杉矶、温哥华',
-    5: '丹佛、凤凰城',
-    6: '芝加哥、墨西哥城',
-    7: '纽约、多伦多',
-    8: '加拉加斯、圣地亚哥',
-    9: '巴西利亚、布宜诺斯艾利斯',
-    10: '中大西洋',
-    11: '亚速尔群岛',
-    12: '伦敦、里斯本',
-    13: '巴黎、柏林',
-    14: '雅典、开罗',
-    15: '莫斯科、利雅得',
-    16: '迪拜、阿布扎比',
-    17: '卡拉奇、塔什干',
-    18: '达卡、阿拉木图',
-    19: '曼谷、雅加达',
-    20: '北京、重庆、香港',
-    21: '东京、首尔',
-    22: '悉尼、关岛',
-    23: '所罗门群岛',
-    24: '奥克兰、惠灵顿',
-  };
 }
 
 /// DP109 机器语言（18 值，序号即传输值）。

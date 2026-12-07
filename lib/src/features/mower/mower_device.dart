@@ -11,6 +11,7 @@ import 'mower_command_result.dart';
 import 'mower_current_plan.dart';
 import 'mower_fault_alarm.dart';
 import 'mower_live_notice.dart';
+import 'mower_time_sync.dart';
 import 'mower_work_countdown.dart';
 
 /// 割草机这一台设备的当前 DP 值 + 下发/上报的唯一入口。
@@ -75,6 +76,30 @@ class MowerDevice extends ChangeNotifier {
 
   /// DP121 最后一帧机器当前计划；设备没报过或认不出为 null。
   MowerCurrentPlan? currentPlan;
+
+  /// DP121 最近一帧**实时上报**（含 0x08 查询的回报）与收到它的本机时刻（2026-12-07 时间同步）。
+  /// 对时比较只用它：SDK 缓存、3 秒兜底现读、整包快照里的帧不知道是多久前的，不拿来算时间差。
+  MowerCurrentPlan? clockFrame;
+  DateTime? clockFrameAt;
+
+  /// 机器当前 UTC 偏移（tz + dst，分钟）；老固件或还没报过 DP121 为 null，页面退回手机时间。
+  /// 首页计划卡、启动时长的 18:00 按它换成机器本地时间（[MowerClock.wallOf]；2026-12-03 方案确认：
+  /// 计划时间统一按机器时间）。
+  int? get machineOffsetMinutes => currentPlan?.offsetMinutes;
+
+  /// 手机所在地区的时区（[MowerPhoneZone]）；用例里换成固定值。
+  MowerPhoneZone Function() phoneZone = _phoneZoneNow;
+
+  /// 手机现在（同 [clock]，给页面用；用例里随 [clock] 换成假时间）。
+  DateTime phoneNow() => clock();
+
+  static MowerPhoneZone _phoneZoneNow() => MowerPhoneZone.of(DateTime.now());
+
+  /// 正在等的那次对时（DP121 下发）的 DP115 回执。
+  Completer<MowerCommandResult?>? _clockSyncWaiter;
+
+  /// 对时下发后等 DP115 的上限。
+  static const Duration clockResultWait = Duration(seconds: 10);
 
   /// 工作时间倒计时的终点：收到 DP121 新帧时的本机时刻 + 该帧 `et − now`（[MowerWorkCountdown]）。
   /// 设备无计划或没报过 DP121 为 null，首页不显示倒计时。
@@ -161,12 +186,6 @@ class MowerDevice extends ChangeNotifier {
   late int rainDelayMinutes;
   late bool rainDelaySwitch;
 
-  /// DP106 / DP107 / DP108 / DP114：时间自动同步、时区枚举序、夏令时、上次对时。
-  late bool timeSyncEnable;
-  late int timezoneIndex;
-  late bool dstEnable;
-  String? deviceTimeUtcSeconds;
-
   /// DP109：机器语言。null = 设备还没报过，界面按手机语言显示默认值。
   MowerLanguage? language;
 
@@ -207,8 +226,7 @@ class MowerDevice extends ChangeNotifier {
   >?
   _reportSub;
 
-  /// 下发排队：每条按调用顺序等上一条发完再发。时间同步要求 DP106 → 107 → 108 → 114
-  /// 的顺序（V2.2 §9.6），异步各发各的会乱序。
+  /// 下发排队：每条按调用顺序等上一条发完再发（例如雨淋设置连发三条），异步各发各的会乱序。
   Future<void> _queue = Future<void>.value();
 
   /// 已下发、还在等回显的 DP → 那次下发的序号（同一条 DP 又发了一次，旧的那次就不再回弹）。
@@ -358,6 +376,7 @@ class MowerDevice extends ChangeNotifier {
     }
     _freshFaultWaiter = null;
     _commandFaultRead = null;
+    _finishClockSync(null);
     _liveNotice.reset();
     _deviceId = null;
   }
@@ -368,6 +387,7 @@ class MowerDevice extends ChangeNotifier {
     _releaseLive();
     _queue = Future<void>.value();
     clock = DateTime.now;
+    phoneZone = _phoneZoneNow;
     _loadLiveDefaults();
     notifyListeners();
   }
@@ -375,11 +395,12 @@ class MowerDevice extends ChangeNotifier {
   /// 真机「设备还没报」时的中性初值：**不编数**。快照里有的 DP 随后由 [_applyReported] 覆盖。
   ///
   /// - 计划为空周、五个区都是 0%（未配置）——真机上不能再画稿子上的演示色块；
-  /// - 盖子按合盖（没报就不拦启动，设备自己会拒）；
-  /// - 时区按手机当前时区（DP107 没报时时间同步页的默认选中项）。
+  /// - 盖子按合盖（没报就不拦启动，设备自己会拒）。
   void _loadLiveDefaults() {
     operatingTimeHours = null;
     currentPlan = null;
+    clockFrame = null;
+    clockFrameAt = null;
     workEndsAt = null;
     _currentPlanChanged = false;
     _stopAwaitingWorkPlan();
@@ -398,12 +419,6 @@ class MowerDevice extends ChangeNotifier {
     rainDetectEnable = false;
     rainDelayMinutes = 0;
     rainDelaySwitch = false;
-    timeSyncEnable = false;
-    timezoneIndex = MowerTimezone.fromDeviceOffset(
-      DateTime.now().timeZoneOffset,
-    );
-    dstEnable = false;
-    deviceTimeUtcSeconds = null;
     language = null;
     schedule = List<MowerScheduleDay>.filled(7, const MowerScheduleDay());
     scheduleRaw = null;
@@ -672,9 +687,9 @@ class MowerDevice extends ChangeNotifier {
       state.logMowerInteraction('倒计时 · 割草机 DP121 $id 无当前计划，不显示倒计时');
       return;
     }
-    String at(int seconds) => _clockText(
-      DateTime.fromMillisecondsSinceEpoch(seconds * 1000),
-    );
+    // 起止按机器墙上时间（tz + dst）写；老固件没有 tz 时退回手机时间。
+    String at(int seconds) =>
+        _clockText(MowerClock.wallOfUtcSeconds(seconds, plan.offsetMinutes));
     final type = switch (plan.type) {
       MowerPlanType.scheduled => '定时计划',
       MowerPlanType.manual => '手动计划',
@@ -813,39 +828,105 @@ class MowerDevice extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 时间同步：DP106 → DP107 → DP108 → DP114，顺序照 V2.2 §9.6 的对时流程。
+  /// 对时：下发 DP121（2026-12-07 时间同步 V2.1 + 固件回复 V2，取代 DP106 → 107 → 108 → 114）。
   ///
-  /// ⚠️ DP106 关着时设备会**拒掉 DP114**，所以关的时候就不发时间戳了，只把开关发下去。
-  void setTimeSync(
+  /// [setNow] 带手机当前 UTC 秒；[timezoneMinutes] 为 null 不改时区（发 32767）；`dst` 固定 255
+  /// （夏令时机器自动、只读）。只对 DP121 带 `tz` 的新固件发（老固件 DP121 只读，由页面先拦）。
+  /// 发出后等这一条的 DP115 最多 [clockResultWait]：成功后再查一次 DP121（0x08）刷新；拒绝按拒绝码
+  /// 给文案（0x12 OTA 忙 / 0x35 忙 / 0x40 参数非法 / 0x41 长度 / 0x42 格式 / 0x44 dst 非 255）。
+  /// 当前计划由机器按规则平移 / 截断 / 结束，跨天也回成功（固件回复 V2 §6、§7）。
+  Future<MowerClockSyncResult> syncClock(
     FlowerpotState state, {
-    required bool enable,
-    required int timezoneIndex,
-    required bool dst,
-  }) {
-    if (!_canWrite(state)) return;
-    _deliver(state, MowerDp.timeSyncEnable, enable, action: '时间自动同步');
-    final index = timezoneIndex.clamp(0, MowerTimezone.count - 1);
-    _deliver(
-      state,
-      MowerDp.timezone,
-      MowerTimezone.codeOf(index),
-      action: '时区 ${MowerTimezone.labelOf(index)}',
+    required bool setNow,
+    int? timezoneMinutes,
+    required String reason,
+  }) async {
+    if (!_canWrite(state)) return const MowerClockSyncResult.notSent();
+    final id = _deviceId!;
+    final generation = _bindingGeneration;
+    final nowSeconds = setNow ? clock().millisecondsSinceEpoch ~/ 1000 : null;
+    final payload = MowerClockCommand.payload(
+      nowSeconds: nowSeconds,
+      timezoneMinutes: timezoneMinutes,
     );
-    _deliver(state, MowerDp.dstEnable, dst, action: '夏令时');
-    this.timezoneIndex = index;
-    timeSyncEnable = enable;
-    dstEnable = dst;
-    if (enable) {
-      final seconds = (DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000)
-          .toString();
-      _deliver(state, MowerDp.deviceTime, seconds, action: '对时（UTC 秒）');
-      deviceTimeUtcSeconds = seconds;
-    } else {
-      state.logMowerInteraction(
-        '跳过 ⚠ 割草机 DP${MowerDp.deviceTime} 未下发：DP${MowerDp.timeSyncEnable} 关闭时设备会拒绝对时',
-      );
+    _finishClockSync(null);
+    final waiter = Completer<MowerCommandResult?>();
+    _clockSyncWaiter = waiter;
+    final identifier = MowerDp.identifiers[MowerDp.scheduleCurrent];
+    final what = <String>[
+      if (nowSeconds != null) '校时',
+      if (timezoneMinutes != null)
+        '时区 ${MowerClock.offsetLabel(timezoneMinutes)}',
+    ].join('、');
+    state.logMowerInteraction(
+      '下发 → 割草机 DP${MowerDp.scheduleCurrent} $identifier=$payload（对时：$what；$reason）',
+    );
+    final sent = await _publish(state, <int, Object>{
+      MowerDp.scheduleCurrent: payload,
+    }, label: 'DP${MowerDp.scheduleCurrent} $identifier（对时）');
+    if (!sent || !_isCurrent(id, generation)) {
+      if (identical(_clockSyncWaiter, waiter)) _finishClockSync(null);
+      return const MowerClockSyncResult.notSent();
     }
-    notifyListeners();
+    final result = await waiter.future.timeout(
+      clockResultWait,
+      onTimeout: () => null,
+    );
+    if (identical(_clockSyncWaiter, waiter)) _clockSyncWaiter = null;
+    if (!_isCurrent(id, generation)) return const MowerClockSyncResult.notSent();
+    if (result == null) {
+      state.logMowerInteraction(
+        '对时 ⚠ 割草机 ${clockResultWait.inSeconds} 秒内没收到 DP${MowerDp.commandResults} 回执，'
+        '再查一次 DP${MowerDp.scheduleCurrent}',
+      );
+      unawaited(queryClock(state, reason: '对时没收到回执'));
+      return const MowerClockSyncResult(MowerClockSyncStatus.noResult);
+    }
+    if (result.code == 0) {
+      state.logMowerInteraction(
+        '对时 ✓ 割草机 DP${MowerDp.commandResults} 成功（seq=${result.seq}），'
+        '再查一次 DP${MowerDp.scheduleCurrent} 刷新',
+      );
+      unawaited(queryClock(state, reason: '对时成功后刷新'));
+      return MowerClockSyncResult(MowerClockSyncStatus.accepted, result);
+    }
+    state.logMowerInteraction(
+      '对时 ✗ 割草机 DP${MowerDp.commandResults} code=${result.code}'
+      '（0x${result.code.toRadixString(16).padLeft(2, '0')}）：'
+      '${result.rejectionMessage ?? '无文案'}',
+    );
+    return MowerClockSyncResult(MowerClockSyncStatus.rejected, result);
+  }
+
+  void _finishClockSync(MowerCommandResult? result) {
+    final waiter = _clockSyncWaiter;
+    _clockSyncWaiter = null;
+    if (waiter != null && !waiter.isCompleted) waiter.complete(result);
+  }
+
+  /// 请机器立刻上报 DP121（0x08 查询，固件回复 V2 §10-1：打开 / 回前台先刷新）。
+  ///
+  /// 回报和实时上报走同一条路，到了记进 [clockFrame]。查询没发出去（离线、已关机、本端没接、SDK 报错）
+  /// 就等机器兜底上报（有计划 60 秒 / 无计划 300 秒）。返回查询是否发出。
+  Future<bool> queryClock(FlowerpotState state, {required String reason}) async {
+    final id = _deviceId;
+    if (id == null || !online || shutdown) return false;
+    final generation = _bindingGeneration;
+    final result = await state.queryMowerDps(id, const <int>[
+      MowerDp.scheduleCurrent,
+    ]);
+    if (!_isCurrent(id, generation)) return false;
+    final ok = result['ok'] == true;
+    final via = result['via'];
+    state.logMowerInteraction(
+      ok
+          ? '查询 → 割草机 DP${MowerDp.scheduleCurrent}（0x08，$reason）已发出'
+                '${via == null ? '' : '（$via）'}，等设备上报'
+          : '查询 ✗ 割草机 DP${MowerDp.scheduleCurrent}（0x08，$reason）没发出去：'
+                '${result['code'] ?? ''} ${result['message'] ?? ''}，'
+                '等兜底上报（有计划 60 秒 / 无计划 300 秒）',
+    );
+    return ok;
   }
 
   /// 机器语言（DP109）。
@@ -943,6 +1024,19 @@ class MowerDevice extends ChangeNotifier {
       );
     } else {
       _applyReported(dps, only: changed);
+      // 实时收到的 DP121（含 0x08 查询的回报）：记下这一帧和收到时的本机时刻，对时比较只用它。
+      // 同一帧可能已被 3 秒兜底现读先刷进 currentPlan，这里不看 sameFrame。
+      if (changed.contains(MowerDp.scheduleCurrent) &&
+          reported != null &&
+          reported.containsKey(MowerDp.scheduleCurrent)) {
+        final frame = MowerCurrentPlan.parse(
+          reported[MowerDp.scheduleCurrent],
+        );
+        if (frame != null) {
+          clockFrame = frame;
+          clockFrameAt = clock();
+        }
+      }
       // 设备重报了 DP18（开机连云全量上报、60 秒兜底或变化即报）：离线前的旧值作废，按这次的显示。
       if (changed.contains(MowerDp.fault) && dps.containsKey(MowerDp.fault)) {
         _faultStale = false;
@@ -1062,11 +1156,17 @@ class MowerDevice extends ChangeNotifier {
     if (pending == null ||
         result.seq == pending.previousSeq ||
         (result.dp != MowerDp.mowSchedule &&
+            result.dp != MowerDp.scheduleCurrent &&
             result.value != null &&
             result.value != pending.value)) {
       return;
     }
     _pendingCommands.remove(result.dp);
+    // 对时（DP121）的回执交给等着的 [syncClock]，由时间同步页 / 首页提醒自己提示。
+    if (result.dp == MowerDp.scheduleCurrent) {
+      _finishClockSync(result);
+      return;
+    }
     if (result.dp == MowerDp.mowSchedule) {
       scheduleCommandResult = result;
       if (result.rejectionMessage != null) {
@@ -1106,19 +1206,25 @@ class MowerDevice extends ChangeNotifier {
     final dp = dps.keys.single;
     if (dp != MowerDp.switchGo &&
         dp != MowerDp.mode &&
-        dp != MowerDp.mowSchedule) {
+        dp != MowerDp.mowSchedule &&
+        dp != MowerDp.scheduleCurrent) {
       return null;
     }
     final raw = dps[dp];
-    final value = dp == MowerDp.mowSchedule
+    final value = dp == MowerDp.mowSchedule || dp == MowerDp.scheduleCurrent
         ? 0
         : dp == MowerDp.switchGo
         ? (raw == true ? 1 : 0)
         : MowerDp.enumOf(MowerMode.values, (item) => item.code, raw)?.value;
     if (value == null) return null;
-    // 一次只跟踪最后实际发送的控制/计划命令；DP101 raw不使用val匹配。
-    _pendingCommands.clear();
     final pending = _PendingMowerCommand(value, _lastCommandResult?.seq);
+    // DP121 对时单独跟踪（不用 val 匹配），不和控制 / 计划命令互相挤掉。
+    if (dp == MowerDp.scheduleCurrent) {
+      _pendingCommands[dp] = pending;
+      return pending;
+    }
+    // 一次只跟踪最后实际发送的控制/计划命令；DP101 raw不使用val匹配。
+    _pendingCommands.removeWhere((key, _) => key != MowerDp.scheduleCurrent);
     _pendingCommands[dp] = pending;
     if (dp == MowerDp.mowSchedule) scheduleCommandResult = null;
     return pending;
@@ -1202,17 +1308,8 @@ class MowerDevice extends ChangeNotifier {
           rainDetectEnable = _asBool(value) ?? rainDetectEnable;
         case MowerDp.rainDelay:
           rainDelayMinutes = _asInt(value) ?? rainDelayMinutes;
-        case MowerDp.timeSyncEnable:
-          timeSyncEnable = _asBool(value) ?? timeSyncEnable;
-        case MowerDp.timezone:
-          timezoneIndex = MowerTimezone.indexOfCode(value) ?? timezoneIndex;
-        case MowerDp.dstEnable:
-          dstEnable = _asBool(value) ?? dstEnable;
         case MowerDp.scheduleCurrent:
           _applyCurrentPlan(value);
-        case MowerDp.deviceTime:
-          final timeText = '${value ?? ''}'.trim();
-          if (timeText.isNotEmpty) deviceTimeUtcSeconds = timeText;
         case MowerDp.language:
           language =
               MowerDp.enumOf(

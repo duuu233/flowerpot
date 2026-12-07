@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../devices/presentation/device_online_guard.dart';
 
@@ -11,6 +12,7 @@ import '../mower_device.dart';
 import '../mower_dp.dart';
 import '../mower_command_result.dart';
 import '../mower_current_plan.dart';
+import '../mower_time_sync.dart';
 import '../mower_work_countdown.dart';
 import 'widgets/mower_card.dart';
 import 'widgets/mower_status_card.dart';
@@ -52,6 +54,19 @@ import 'widgets/mower_start_dialog.dart';
 /// - 故障位清掉之后再出现，算新故障，再弹；弹窗开着时又来了新故障，关掉后接着弹；
 /// - 只在用户看着这一页时弹：外壳是 IndexedStack，切到「计划 / 设置」这一页还活着（[active] 为 false），
 ///   上面压着二级页时也不弹；回到这一页后按当前故障补弹。
+///
+/// ## 时间同步（2026-12-07，时间同步 V2.1 + 固件回复 V2）
+///
+/// 打开首页、App 回到前台：先请机器上报 DP121（0x08，[MowerDevice.queryClock]），等到**这之后实时收到**的
+/// 那一帧再和手机比较（[MowerClockCheck]），SDK 缓存里的旧帧不用；查询没回就等机器兜底上报。
+/// - 老固件（DP121 没有 `tz`）：不下发，只记日志（时间同步页提示升级）；
+/// - 时区一致、时间差 < 5 分钟：不动；只有夏令时不一致、手机在半点时区：不提醒；
+/// - 机器没有计划、时区一致、时间差 ≥ 5 分钟：不提醒，直接下发 `now`；
+/// - 时区不同，或机器有计划（同步会平移当前任务）：弹「同步割草机时间」，确认后下发；取消后同一台设备
+///   当天不再提醒（本机记日期）。
+/// 弹窗与「设备告警」/「设备异常」共用一个队列，不叠弹；只在用户看着这一页时处理。
+/// 计划卡的日期、星期、时段进度，手动计划起止，启动时长的「距离 18:00」都按机器本地时间（UTC + tz + dst）算，
+/// 老固件按手机时间。
 class MowerControlPage extends StatefulWidget {
   const MowerControlPage({
     super.key,
@@ -87,8 +102,14 @@ class _MowerControlPageState extends State<MowerControlPage> {
   final List<({MowerCommandResult result, int generation})> _commandNotices =
       [];
 
+  /// 这一轮时间比较从什么时候开始（打开首页 / 回到前台时记下并发 0x08）：只认这之后实时收到的 DP121。
+  /// 比较过一次就清掉，下次打开 / 回前台再来。
+  DateTime? _clockCheckSince;
+  late final AppLifecycleListener _lifecycle;
+
   @override
   void dispose() {
+    _lifecycle.dispose();
     _linkTimer?.cancel();
     unawaited(_commandSub?.cancel());
     _device.removeListener(_scheduleFaultCheck);
@@ -132,13 +153,184 @@ class _MowerControlPageState extends State<MowerControlPage> {
     }
     // 已关机（DP113）：关机前留下的故障位不弹，开机后按新上报再判。
     // 离线、或离线后重新上线但设备还没重报 DP18：离线前的旧故障不弹（2026-12-02）。
-    if (_device.shutdown) return;
-    final bitmap = _device.visibleFaultBitmap;
-    if (bitmap == null) return;
-    final active = MowerFault.activeBits(bitmap).toSet();
-    _faultShown.retainAll(active);
-    if (active.difference(_faultShown).isEmpty) return;
-    unawaited(_showFaultDialog(bitmap, active));
+    final bitmap = _device.shutdown ? null : _device.visibleFaultBitmap;
+    if (bitmap != null) {
+      final active = MowerFault.activeBits(bitmap).toSet();
+      _faultShown.retainAll(active);
+      if (active.difference(_faultShown).isNotEmpty) {
+        unawaited(_showFaultDialog(bitmap, active));
+        return;
+      }
+    }
+    // 故障都处理完了，再看时间同步要不要提醒（同一个队列，不和告警叠弹）。
+    _checkClock();
+  }
+
+  /// 打开首页 / 回到前台：记下开始时刻，请机器上报 DP121（0x08）。比较在收到之后的那一帧时做
+  /// （[_checkClock]，跟着设备通知走）。
+  void _startClockCheck(String reason) {
+    if (!mounted) return;
+    _clockCheckSince = _device.phoneNow();
+    unawaited(_device.queryClock(FlowerpotScope.of(context), reason: reason));
+  }
+
+  /// 本轮比较等到了新鲜 DP121 就比一次。
+  void _checkClock() {
+    final since = _clockCheckSince;
+    final frame = _device.clockFrame;
+    final at = _device.clockFrameAt;
+    if (since == null || frame == null || at == null || at.isBefore(since)) {
+      return;
+    }
+    _clockCheckSince = null;
+    unawaited(_handleClock(frame, at));
+  }
+
+  Future<void> _handleClock(MowerCurrentPlan frame, DateTime at) async {
+    final state = FlowerpotScope.of(context);
+    final check = MowerClockCheck.evaluate(
+      frame: frame,
+      receivedAt: at,
+      phone: _device.phoneZone(),
+    );
+    state.logMowerInteraction(_clockCheckLog(check));
+    if (!_device.online || _device.shutdown) return;
+    switch (check.action) {
+      case MowerClockAction.none:
+        return;
+      case MowerClockAction.silent:
+        await _device.syncClock(
+          state,
+          setNow: true,
+          reason: '自动校时：无当前计划、时区一致、时间差 ${check.diffMinutes} 分钟',
+        );
+      case MowerClockAction.prompt:
+        final id = _device.deviceId;
+        if (id == null) return;
+        if (await _clockPromptDeclinedToday(id)) {
+          state.logMowerInteraction('时间同步 · 今天已在提醒里取消过，这台割草机今天不再提醒');
+          return;
+        }
+        if (!mounted) return;
+        await _showClockPrompt(check, id);
+    }
+  }
+
+  static String _clockCheckLog(MowerClockCheck check) {
+    final frame = check.frame;
+    if (check.oldFirmware) {
+      return '时间同步 · 割草机 DP${MowerDp.scheduleCurrent} 没有 tz（老固件），不下发对时，需先升级固件';
+    }
+    final phone = check.phone;
+    final action = switch (check.action) {
+      MowerClockAction.none => '不用同步',
+      MowerClockAction.silent => '直接校时',
+      MowerClockAction.prompt => '提醒后同步',
+    };
+    return '时间同步 · 比较：手机 ${MowerClock.offsetLabel(phone.standardMinutes)}'
+        '${phone.dstOn ? '（夏令时）' : ''} / 割草机 tz=${frame.timezoneMinutes} '
+        'dst=${frame.dstMinutes}，时间差 ${check.diffSeconds} 秒，'
+        '计划 t=${frame.type.index}'
+        '${check.zoneUnsupported ? '，手机时区非整点或超出 ±12 小时（不下发 tz）' : ''}'
+        '${check.dstDiffers ? '，只有夏令时不一致（只读，不提醒）' : ''} → $action';
+  }
+
+  static String _clockDeclineKey(String id) => 'mower_clock_prompt_declined.$id';
+
+  String _todayText() {
+    final today = _device.phoneNow();
+    return '${today.year}-${today.month}-${today.day}';
+  }
+
+  Future<bool> _clockPromptDeclinedToday(String id) async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      return preferences.getString(_clockDeclineKey(id)) == _todayText();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _rememberClockDeclined(String id) async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      await preferences.setString(_clockDeclineKey(id), _todayText());
+    } catch (_) {
+      // 记不下来只是今天可能再提醒一次。
+    }
+  }
+
+  Future<void> _showClockPrompt(MowerClockCheck check, String id) async {
+    final generation = _device.bindingGeneration;
+    bool current() =>
+        mounted &&
+        widget.active &&
+        _device.deviceId == id &&
+        _device.bindingGeneration == generation &&
+        ModalRoute.of(context)?.isCurrent != false;
+    if (!current() || _faultDialogOpen) {
+      // 这会儿弹不了（切走了 / 别的弹窗开着）：下次打开或回前台再比。
+      return;
+    }
+    _faultDialogOpen = true;
+    try {
+      final state = FlowerpotScope.of(context);
+      final machineZone = MowerClock.offsetLabel(check.frame.timezoneMinutes!);
+      final phoneZone = MowerClock.offsetLabel(check.phone.standardMinutes);
+      final lines = <String>[
+        if (check.zoneDiffers)
+          '手机所在地区的时区（$phoneZone）与割草机（$machineZone）不一致，同步后割草机按手机时区设置。',
+        if (check.timeOff) '割草机时间与手机相差约 ${check.diffMinutes} 分钟。',
+        if (check.hasPlan)
+          '割草机正在执行任务，同步后任务时间会随之平移；平移后若与下一段计划重叠，下一段计划会被跳过。',
+        '是否同步割草机时间？',
+      ];
+      state.logMowerInteraction('弹窗 → 同步割草机时间：${lines.join(' ')}');
+      final confirmed = await showAppDialog(
+        context,
+        title: '同步割草机时间',
+        message: lines.join('\n'),
+        icon: Icons.schedule_rounded,
+        confirmLabel: '同步',
+        barrierDismissible: false,
+      );
+      if (!mounted) return;
+      if (confirmed != true) {
+        state.logMowerInteraction('时间同步 · 用户取消，这台割草机今天不再提醒');
+        await _rememberClockDeclined(id);
+        return;
+      }
+      if (!current() || !_device.online || _device.shutdown) return;
+      final result = await _device.syncClock(
+        state,
+        setNow: true,
+        timezoneMinutes: check.sendTimezone,
+        reason: '首页提醒后确认',
+      );
+      if (!mounted) return;
+      switch (result.status) {
+        case MowerClockSyncStatus.accepted:
+          showAppMessage(context, '时间同步成功');
+        case MowerClockSyncStatus.rejected:
+          await showAppNoticeDialog(
+            context,
+            title: '时间同步未生效',
+            message: result.rejectionMessage,
+            icon: Icons.error_outline_rounded,
+          );
+        case MowerClockSyncStatus.noResult:
+          showAppMessage(
+            context,
+            '已发送，暂未收到割草机确认，可在「设置 → 时间同步」查看',
+            tone: AppMessageTone.info,
+          );
+        case MowerClockSyncStatus.notSent:
+          break;
+      }
+    } finally {
+      _faultDialogOpen = false;
+      if (mounted) _scheduleFaultCheck();
+    }
   }
 
   Future<void> _showCommandNotice(MowerCommandResult result) async {
@@ -194,6 +386,9 @@ class _MowerControlPageState extends State<MowerControlPage> {
   @override
   void initState() {
     super.initState();
+    _lifecycle = AppLifecycleListener(
+      onResume: () => _startClockCheck('回到前台'),
+    );
     _device.addListener(_scheduleFaultCheck);
     _commandSub = _device.commandResults.listen((event) {
       if (!mounted ||
@@ -236,6 +431,8 @@ class _MowerControlPageState extends State<MowerControlPage> {
         );
       // 进页面时已经有故障，也告诉用户一次
       _scheduleFaultCheck();
+      // 时间同步：打开首页先请机器上报 DP121，收到后比较（2026-12-07）。
+      _startClockCheck('打开首页');
     });
   }
 
@@ -338,7 +535,7 @@ class _MowerControlPageState extends State<MowerControlPage> {
     if (id == null) return;
     final confirmed = await showMowerSafetyDialog(context);
     if (!mounted || !confirmed || !current()) return;
-    final maxHours = mowerStartMaxHours(widget.now());
+    final maxHours = mowerStartMaxHours(_machineNow());
     if (maxHours == 0) {
       await _showTimeUnavailable();
       return;
@@ -365,13 +562,18 @@ class _MowerControlPageState extends State<MowerControlPage> {
   Future<void> _showTimeUnavailable() => showAppNoticeDialog(
     context,
     title: '暂时无法启动',
-    message: mowerStartUnavailableMessage(widget.now()),
+    message: mowerStartUnavailableMessage(_machineNow()),
     icon: Icons.schedule_rounded,
   );
 
+  /// 机器本地时间「现在」：启动时长的「距离今天 18:00」按机器时间算（老固件没有 tz 时按手机）。
+  DateTime _machineNow() =>
+      MowerClock.wallOf(widget.now(), _device.machineOffsetMinutes);
+
   Future<bool> _validStartHours(int hours) async {
-    final maxHours = mowerStartMaxHours(widget.now());
-    if (mowerStartHoursValid(widget.now(), hours)) return true;
+    final now = _machineNow();
+    final maxHours = mowerStartMaxHours(now);
+    if (mowerStartHoursValid(now, hours)) return true;
     if (hours <= 0) {
       await showAppNoticeDialog(
         context,
@@ -465,6 +667,7 @@ class _MowerControlPageState extends State<MowerControlPage> {
                     workEndsAt: _device.visibleWorkEndsAt,
                     workLoading: _device.awaitingWorkPlan,
                     now: widget.now,
+                    offsetMinutes: _device.machineOffsetMinutes,
                   ),
                   const SizedBox(height: 8),
                   _ActionPanel(
@@ -617,10 +820,11 @@ class _NoticeBar extends StatelessWidget {
 /// 先看倒计时：为 0（含无计划、没报过 DP121、旧固件）直接今日计划，不看 DP121 类型；大于 0 才按 `t`，
 /// 手动计划（2）显示手动计划，其余显示今日计划（[MowerWorkCountdown.showsManualPlan]）。
 /// - 今日计划：时段**来自 DP101 解析**（2026-09-18 用户：割草计划不存数据库），两个时段同一样式，
-///   各带按手机时间算的「未开始 / 进行中 / 已结束」；修边跟在「今日计划」后面。
+///   各带按机器时间算的「未开始 / 进行中 / 已结束」；修边跟在「今日计划」后面。
 /// - 手动计划：起止时间取 DP121 的 st / et，不显示修边。
 /// - 两种都在原来修边的位置显示工作时间倒计时（隐藏规则不变：只看 DP121 算出的剩余为 0）。
-/// 日期和星期都读手机。倒计时到 0、时段开始 / 结束、跨零点时卡片自己重画。
+/// 日期、星期、时段进度、手动计划起止按机器本地时间（UTC + tz + dst，2026-12-07）；机器没报 tz（老固件）
+/// 按手机。倒计时到 0、时段开始 / 结束、跨零点时卡片自己重画。
 class _PlanCard extends StatefulWidget {
   const _PlanCard({
     required this.schedule,
@@ -628,6 +832,7 @@ class _PlanCard extends StatefulWidget {
     required this.workEndsAt,
     required this.workLoading,
     required this.now,
+    required this.offsetMinutes,
   });
 
   final List<MowerScheduleDay> schedule;
@@ -643,11 +848,14 @@ class _PlanCard extends StatefulWidget {
 
   final DateTime Function() now;
 
+  /// 机器当前 UTC 偏移（tz + dst，分钟，[MowerDevice.machineOffsetMinutes]）；null 按手机时间。
+  final int? offsetMinutes;
+
   @override
   State<_PlanCard> createState() => _PlanCardState();
 }
 
-/// 今日计划里一个时段相对手机当前时间的进度。
+/// 今日计划里一个时段相对机器当前时间的进度。
 enum _SlotPhase {
   notStarted('未开始', MowerColors.inkSecondary),
   running('进行中', MowerColors.brand),
@@ -691,21 +899,26 @@ class _PlanCardState extends State<_PlanCard> {
   }
 
   /// 下一次显示会变的时刻：倒计时到 0（切回今日计划）、今天某个时段开始 / 结束、零点换日期。
-  void _scheduleRefresh(DateTime now, List<MowerScheduleSlot> slots) {
+  /// [now] 是真实时刻（倒计时终点按它比），[wall] 是机器墙上时间（时段与零点按它算）。
+  void _scheduleRefresh(
+    DateTime now,
+    DateTime wall,
+    List<MowerScheduleSlot> slots,
+  ) {
     _refresh?.cancel();
-    final midnight = DateTime(now.year, now.month, now.day);
+    final midnight = MowerClock.startOfDay(wall);
     final endsAt = widget.workEndsAt;
-    final moments = <DateTime>[
-      if (endsAt != null) endsAt,
-      for (final slot in slots) ...<DateTime>[
-        midnight.add(Duration(minutes: slot.startMinutes)),
-        midnight.add(Duration(minutes: slot.endMinutes)),
+    final waits = <Duration>[
+      if (endsAt != null) endsAt.difference(now),
+      for (final slot in slots) ...<Duration>[
+        midnight.add(Duration(minutes: slot.startMinutes)).difference(wall),
+        midnight.add(Duration(minutes: slot.endMinutes)).difference(wall),
       ],
-      DateTime(now.year, now.month, now.day + 1),
-    ].where((moment) => moment.isAfter(now));
-    if (moments.isEmpty) return;
-    final next = moments.reduce((a, b) => a.isBefore(b) ? a : b);
-    _refresh = Timer(next.difference(now), () {
+      MowerClock.nextDay(wall).difference(wall),
+    ].where((wait) => wait > Duration.zero);
+    if (waits.isEmpty) return;
+    final next = waits.reduce((a, b) => a < b ? a : b);
+    _refresh = Timer(next, () {
       if (mounted) setState(() {});
     });
   }
@@ -713,8 +926,10 @@ class _PlanCardState extends State<_PlanCard> {
   @override
   Widget build(BuildContext context) {
     final now = widget.now();
+    // 日期、星期、时段进度按机器墙上时间（老固件按手机）。
+    final wall = MowerClock.wallOf(now, widget.offsetMinutes);
     // DateTime.weekday 是 1=周一…7=周日，界面序是 0=周日…6=周六。
-    final weekday = now.weekday % 7;
+    final weekday = wall.weekday % 7;
     final day = weekday < widget.schedule.length
         ? widget.schedule[weekday]
         : const MowerScheduleDay();
@@ -724,20 +939,20 @@ class _PlanCardState extends State<_PlanCard> {
       for (final slot in <MowerScheduleSlot?>[day.slotOne, day.slotTwo])
         if (slot != null && slot.validForDevice) slot,
     ];
-    _scheduleRefresh(now, slots);
+    _scheduleRefresh(now, wall, slots);
     final manual = MowerWorkCountdown.showsManualPlan(
       plan: widget.plan,
       endsAt: widget.workEndsAt,
       now: now,
     );
     final dateText =
-        '${now.year}.${_two(now.month)}.${_two(now.day)} · ${_weekdayLabels[weekday]}';
+        '${wall.year}.${_two(wall.month)}.${_two(wall.day)} · ${_weekdayLabels[weekday]}';
     final countdown = MowerWorkCountdownView(
       endsAt: widget.workEndsAt,
       loading: widget.workLoading,
       now: widget.now,
     );
-    final nowMinutes = now.hour * 60 + now.minute;
+    final nowMinutes = wall.hour * 60 + wall.minute;
     final plan = widget.plan;
     final List<Widget> rows;
     if (manual && plan != null) {
@@ -883,10 +1098,14 @@ class _PlanCardState extends State<_PlanCard> {
     );
   }
 
-  /// 手动计划的起止：DP121 的 st / et（UTC 秒）换成手机本地时间；结束在次日零点（截到当天 24:00）写 24:00。
+  /// 手动计划的起止：DP121 的 st / et（UTC 秒）换成机器本地时间（UTC + tz + dst，固件回复 V2 §2；老固件
+  /// 没有 tz 时按手机）；结束在次日零点（截到当天 24:00）写 24:00。
   static String _manualRange(MowerCurrentPlan plan) {
-    final start = DateTime.fromMillisecondsSinceEpoch(plan.startSeconds * 1000);
-    final end = DateTime.fromMillisecondsSinceEpoch(plan.endSeconds * 1000);
+    final start = MowerClock.wallOfUtcSeconds(
+      plan.startSeconds,
+      plan.offsetMinutes,
+    );
+    final end = MowerClock.wallOfUtcSeconds(plan.endSeconds, plan.offsetMinutes);
     String clock(DateTime time) => '${_two(time.hour)}:${_two(time.minute)}';
     final endText =
         end.hour == 0 && end.minute == 0 && end.day != start.day
