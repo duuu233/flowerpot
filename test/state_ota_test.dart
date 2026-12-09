@@ -12,8 +12,8 @@ void main() {
     'OTA starts via SDK; DP168 is brightness and version is report-only',
     () {
       // 升级发起走 SDK；DP168 是手动亮度，不是升级结果：
-      // 走的是涂鸦 SDK 的 OTA 接口（Android newOTAInstance/getOtaInfo/startOta，
-      // iOS getFirmwareUpgradeInfo/upgradeFirmware），由原生桥接封装。
+      // 走的是涂鸦 SDK 的 OTA 接口（Android OTA Service getFirmwareUpgradeInfo/startFirmwareUpgrade，
+      // iOS checkFirmwareUpgrade/startFirmwareUpgrade:），由原生桥接封装。
       expect(TuyaConfig.dp['firmware_version'], 148);
       expect(TuyaConfig.dp['hardware_version'], 149);
       expect(

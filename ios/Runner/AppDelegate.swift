@@ -866,8 +866,10 @@ final class FlowerpotTuyaBridge: NSObject {
     }
     // 闭包显式捕获 device：回调是异步的，不捕获的话实例可能在云端回话之前就被
     // ARC 释放，结果既不 success 也不 failure。
-    device.getFirmwareUpgradeInfo({ [weak self, device] models in
-      self?.otaLog(id, "checkFirmware → \(models.count) 条：\(FlowerpotTuyaBridge.otaModels(models))")
+    // 2026-12-09 由废弃的 `getFirmwareUpgradeInfo`（只返回普通固件）换成文档推荐的
+    // `checkFirmwareUpgrade`（普通固件 + PID 版本固件），与 `startFirmwareUpgrade:` 配套。
+    device.checkFirmwareUpgrade({ [weak self, device] models in
+      self?.otaLog(id, "checkFirmware checkFirmwareUpgrade → \(models.count) 条：\(FlowerpotTuyaBridge.otaModels(models))")
       // One model per upgradable component; upgradeStatus 1 is "an update is
       // waiting", 2 is "upgrading" and 5 is "waiting for the device to wake".
       // 2/5 是已经在跑的升级（例如升级中途关掉 App 后重开）：报 inProgress，Dart 只
@@ -904,9 +906,11 @@ final class FlowerpotTuyaBridge: NSObject {
       .trimmingCharacters(in: .whitespaces) ?? ""
     let expectedComponent = (args["componentType"] as? NSNumber)?.intValue
     otaLog(id, "startFirmwareUpgrade target=\(targetVersion) component=\(expectedComponent.map { String($0) } ?? "nil")")
-    device.getFirmwareUpgradeInfo({ [weak self] models in
+    // 发起前重查一次（不复用检查时的记录），与 checkFirmware 同一个接口 `checkFirmwareUpgrade`，
+    // 组件 / 版本口径一致；传给 `startFirmwareUpgrade:` 的就是这里拿到的那条。
+    device.checkFirmwareUpgrade({ [weak self] models in
       guard let self else { return }
-      self.otaLog(id, "getFirmwareUpgradeInfo → \(models.count) 条：\(FlowerpotTuyaBridge.otaModels(models))")
+      self.otaLog(id, "checkFirmwareUpgrade → \(models.count) 条：\(FlowerpotTuyaBridge.otaModels(models))")
       let matching = models.filter {
         (targetVersion.isEmpty || $0.version == targetVersion) &&
           (expectedComponent == nil || $0.type == expectedComponent)
@@ -946,7 +950,7 @@ final class FlowerpotTuyaBridge: NSObject {
       self.otaLog(id, "SDK startFirmwareUpgrade 已返回")
       result(nil)
     }, failure: { [weak self] error in
-      self?.otaLog(id, "getFirmwareUpgradeInfo 失败 \(FlowerpotTuyaBridge.otaError(error))")
+      self?.otaLog(id, "checkFirmwareUpgrade 失败 \(FlowerpotTuyaBridge.otaError(error))")
       self?.releaseOta(id)
       self?.fail(result, error)
     })
@@ -1115,8 +1119,18 @@ final class FlowerpotTuyaBridge: NSObject {
   fileprivate static func otaModels(_ models: [ThingSmartFirmwareUpgradeModel]?) -> String {
     (models ?? []).map {
       "{type=\($0.type) version=\($0.version ?? "nil") current=\($0.currentVersion ?? "nil") " +
-        "upgradeStatus=\($0.upgradeStatus.rawValue) upgradeType=\($0.upgradeType)}"
+        "upgradeStatus=\($0.upgradeStatus.rawValue) upgradeType=\($0.upgradeType) " +
+        "upgradeMode=\(otaUpgradeMode($0))}"
     }.joined(separator: ", ")
+  }
+
+  /// 固件记录的 `upgradeMode`（0 普通固件 / 1 PID 版本固件，`checkFirmwareUpgrade` 才会给 1），只写日志。
+  /// 按 KVC 安全读取，属性不在时写 nil。
+  fileprivate static func otaUpgradeMode(_ model: NSObject) -> String {
+    guard model.responds(to: NSSelectorFromString("upgradeMode")),
+      let mode = model.value(forKey: "upgradeMode") as? NSNumber
+    else { return "nil" }
+    return mode.stringValue
   }
 
   fileprivate static func otaError(_ error: Error?) -> String {

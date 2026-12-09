@@ -3822,8 +3822,8 @@ class FlowerpotState extends ChangeNotifier {
   ///
   /// OTA 不是功能点：2026-09-03 的表里只有 148 `firmware_version` 和 149
   /// `hardware_version` 两个只读版本号，升级本身走涂鸦 SDK 的 OTA 接口
-  /// （Android `newOTAInstance`/`getOtaInfo`/`startOta`，iOS
-  /// `getFirmwareUpgradeInfo`/`upgradeFirmware`），由原生桥接封装。App 自始至
+  /// （Android `newOTAServiceInstance` 的 `getFirmwareUpgradeInfo`/`startFirmwareUpgrade`，
+  /// iOS `checkFirmwareUpgrade`/`startFirmwareUpgrade:`），由原生桥接封装。App 自始至
   /// 终不和设备直接说话：问版本、发起升级、收进度，三步都是对着 SDK。
   Future<FirmwareUpdate?> checkFirmware(String id) async {
     _requireDeviceOnline(id);

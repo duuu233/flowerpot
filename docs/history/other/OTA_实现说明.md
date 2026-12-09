@@ -1,5 +1,9 @@
 # 固件升级状态监控（花盆 / 割草机）
 
+## 2026-12-09 iOS 查新固件改用 checkFirmwareUpgrade
+
+iOS 查新固件（`checkFirmware` 与 `startFirmwareUpgrade` 发起前重查）由已废弃的 `getFirmwareUpgradeInfo`（只返回普通固件）换成文档推荐的 `checkFirmwareUpgrade`（普通固件 + PID 版本固件），与 `startFirmwareUpgrade:` 配套；筛选、预检、接回、发起与状态映射不变。OTA 调试日志的固件列表每条加 `upgradeMode`（0 普通 / 1 PID 版本）。涂鸦 iOS 文档没有控制升级速度、通道或分包的接口或参数；本次替换不能据此认定提速，iOS 比 Android 慢仍按 `[ota-timing]` 与状态日志定位。未编译、未真机。
+
 ## 2026-12-02 iOS 改用新版升级接口（与 Android 对齐）
 
 问题：iOS 割草机升级一直只显示「固件安装中」、没有百分比。iOS 原走旧接口 `upgradeFirmware` + `firmwareUpgradeProgress`，只有百分比、没有阶段码与查询兜底；旧进度回调的 `progress` 没有文档口径，桥接按 0–1 乘 100，现场首个进度就成了 100%（≥98 即安装中），之后越界的值被 Dart 丢掉，界面一直停在安装中（说明给的是 0–100）。
@@ -117,7 +121,7 @@ App 继续使用涂鸦SDK传输、安装和进度监听，没有自行切分固�
 
 ## 1. 新版本监控（拉取）
 
-**调用**：Android 优先 `newOTAServiceInstance(devId).getFirmwareUpgradeInfo()`，旧 SDK 保留 `newOTAInstance/getOtaInfo`；iOS `getFirmwareUpgradeInfo`（`state.checkFirmware` → `tuya_repository.dart` → 原生层）。
+**调用**：Android 优先 `newOTAServiceInstance(devId).getFirmwareUpgradeInfo()`，旧 SDK 保留 `newOTAInstance/getOtaInfo`；iOS `checkFirmwareUpgrade`（2026-12-09 前为 `getFirmwareUpgradeInfo`；`state.checkFirmware` → `tuya_repository.dart` → 原生层）。
 
 **判定**：SDK 按组件返回记录，优先取 `upgradeStatus == 1` 的待装版本，否则识别 2 / 5（已有升级 / 等待唤醒）。同一条记录保留目标版本、当前版本、组件类型和升级方式。新版本为空或等于当前版本时没有可展示更新。已有任务标记 `inProgress`，不亮新版本红点、不弹新升级提醒；手动检查可重新挂接监听与查询，不重复下发启动命令。
 
