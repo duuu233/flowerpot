@@ -4465,17 +4465,26 @@ class FlowerpotState extends ChangeNotifier {
   /// 用户做完卡片上的动作、点了按钮之后才调。结果：
   /// - 成功：`success`；
   /// - 设备回 fail：`code: 'calib_fail'`，消息按步骤给（§5.5）；
-  /// - 没等到回执：`code: 'receipt_timeout'`。
+  /// - 没等到回执：`code: 'receipt_timeout'`；第 4 步（保存）没等到时是
+  ///   `code: 'save_unconfirmed'`。
+  ///
+  /// 第 4 步没等到回执时**设备很可能已经保存**（2026-12-11 iPhone 现场：设备屏显示成功、
+  /// App 没收到回执，用户再点一次「完成校准」，设备已退出校准、回 fail，App 就弹了「从第
+  /// 1 步重新开始」）。所以第 4 步多等一段并请设备重报 DP160；还是没有就交给页面改用
+  /// [confirmWaterLevelCalibration] 再查，**不再重发 4**。
   Future<ActionResult> calibrateWaterLevel(String id, int step) =>
       _guard(() async {
         if (step < 0 || step >= TuyaConfig.calibrationSteps.length) {
           throw TuyaException('unknown_dp', '未知的校准步骤：$step');
         }
+        final save = step == TuyaConfig.calibrationSteps.length - 1;
         final ok = await _publishCalibration(
           id,
           TuyaConfig.calibrationSteps[step],
           TuyaConfig.calibrationReceiptObjects[step],
+          save: save,
         );
+        if (save) return _calibrationSaveResult(ok);
         if (ok == null) {
           return const ActionResult(
             false,
@@ -4486,12 +4495,44 @@ class FlowerpotState extends ChangeNotifier {
         if (!ok) {
           return ActionResult(false, switch (step) {
             0 => '未能开始校准，请确认设备在线后重试',
-            4 => '校准数据异常，请从第 1 步重新开始',
             _ => '未检测到加水或操作过快，请确认已加入对应水量并等待 5 秒后重试',
           }, code: 'calib_fail');
         }
-        return ActionResult(true, step == 4 ? '校准完成' : '已记录');
+        return const ActionResult(true, '已记录');
       });
+
+  /// 第 4 步（保存）没等到回执之后再确认一次：**不重发 4**，只查设备回过的保存结果。
+  ///
+  /// 先读 SDK 设备模型里的 DP160，再请设备重报一次 DP160 并等 [calibrationReceiptTimeout]。
+  /// 结果同 [calibrateWaterLevel] 第 4 步：成功 / `calib_fail` / `save_unconfirmed`。
+  Future<ActionResult> confirmWaterLevelCalibration(String id) =>
+      _guard(() async {
+        final ok = await _confirmCalibrationReceipt(
+          id,
+          'calib:${TuyaConfig.calibrationReceiptObjects.last}:',
+          before: _calibrationSaveBaseline[id],
+          grace: calibrationReceiptTimeout,
+        );
+        return _calibrationSaveResult(ok);
+      });
+
+  ActionResult _calibrationSaveResult(bool? ok) => switch (ok) {
+    true => const ActionResult(true, '校准完成'),
+    false => const ActionResult(
+      false,
+      '校准数据异常，请从第 1 步重新开始',
+      code: 'calib_fail',
+    ),
+    null => const ActionResult(
+      false,
+      '还没收到设备的保存结果',
+      code: 'save_unconfirmed',
+    ),
+  };
+
+  /// 每台设备发第 4 步之前 DP160 的值，[confirmWaterLevelCalibration] 用它分辨读到的是不是
+  /// 这次保存的结果。
+  final Map<String, String?> _calibrationSaveBaseline = <String, String?>{};
 
   /// 取消校准：DP140 = 5（丢弃暂存），等 `calib:step5:ok`。没等到回执返回
   /// `code: 'receipt_timeout'`，页面提示「未收到设备确认」。
@@ -4553,6 +4594,10 @@ class FlowerpotState extends ChangeNotifier {
   @visibleForTesting
   static Duration calibrationReceiptTimeout = const Duration(seconds: 10);
 
+  /// 第 4 步（保存）等满 [calibrationReceiptTimeout] 还没回执时，请设备重报 DP160 后再等多久。
+  @visibleForTesting
+  static Duration calibrationSaveGrace = const Duration(seconds: 10);
+
   /// Tells the planter itself to reset (DP 141) before the SDK unbinds it.
   ///
   /// The SDK's `resetFactory` clears the cloud binding; the DP is what the
@@ -4584,22 +4629,106 @@ class FlowerpotState extends ChangeNotifier {
     }
   }
 
-  /// 下发 DP140 的一步并等回执：true ok / false fail / null 超时。
+  /// 下发 DP140 的一步并等回执：true ok / false fail / null 没等到。
+  ///
+  /// 推送没到（迟到、漏推）时 SDK 设备模型里的 DP160 照样会更新：等满之后再读一次模型，
+  /// 变成了本步的回执也算数。[save]（第 4 步）时还会请设备重报 DP160，再等
+  /// [calibrationSaveGrace]。
   Future<bool?> _publishCalibration(
     String id,
     String step,
-    String receiptObject,
-  ) async {
+    String receiptObject, {
+    bool save = false,
+  }) async {
     final dpId = TuyaConfig.dp['water_level_calib'];
     if (dpId == null) {
       throw const TuyaException('unsupported_dp', '当前产品未提供水位校准功能点');
     }
-    return _publishAwaitingReceipt(
+    final prefix = 'calib:$receiptObject:';
+    // 下发前的 DP160：之后从模型读到的值和它不同、又是本步的回执，才是这次的结果。
+    final before = await _currentOpResult(id);
+    if (save) _calibrationSaveBaseline[id] = before;
+    final ok = await _publishAwaitingReceipt(
       id,
       <int, Object>{dpId: step},
-      receiptPrefix: 'calib:$receiptObject:',
+      receiptPrefix: prefix,
       timeout: calibrationReceiptTimeout,
     );
+    if (ok != null) return ok;
+    _logInteraction('校准 $step 未在 ${calibrationReceiptTimeout.inSeconds} 秒内收到回执');
+    return _confirmCalibrationReceipt(
+      id,
+      prefix,
+      before: before,
+      grace: save ? calibrationSaveGrace : Duration.zero,
+    );
+  }
+
+  /// 推送没等到时补查本步回执：先读 SDK 设备模型里的 DP160；[grace] 大于 0 时再请设备
+  /// 重报 DP160（0x08）、等这段时间的推送，最后再读一次模型。返回 true / false / null。
+  Future<bool?> _confirmCalibrationReceipt(
+    String id,
+    String prefix, {
+    required String? before,
+    required Duration grace,
+  }) async {
+    final cached = _freshCalibrationResult(
+      await _currentOpResult(id),
+      prefix,
+      before,
+    );
+    if (cached != null || grace <= Duration.zero) return cached;
+    final dpId = TuyaConfig.dp['op_result'];
+    if (dpId == null) return null;
+    final receipt = Completer<bool?>();
+    final subscription = _opReceipts.stream
+        .where(
+          (event) => event.deviceId == id && event.receipt.startsWith(prefix),
+        )
+        .listen((event) {
+          if (receipt.isCompleted) return;
+          final result = event.receipt.substring(prefix.length).trim();
+          receipt.complete(result == 'ok');
+        });
+    try {
+      final query = await _repository
+          .queryDps(id, <int>[dpId])
+          .catchError(
+            (Object error) => <String, Object?>{'ok': false, 'code': '$error'},
+          );
+      _logInteraction(
+        '校准结果 → 请设备重报 DP$dpId：'
+        '${query['ok'] == true ? '已发出' : '未发出（${query['code'] ?? '-'}）'}',
+      );
+      final pushed = await receipt.future.timeout(grace, onTimeout: () => null);
+      if (pushed != null) return pushed;
+    } finally {
+      await subscription.cancel();
+    }
+    return _freshCalibrationResult(await _currentOpResult(id), prefix, before);
+  }
+
+  /// [value] 是这次的本步回执才返回结果（ok → true，其它 → false）；不是本步的、
+  /// 和下发前一样的（旧值）、读不到的都返回 null。
+  bool? _freshCalibrationResult(String? value, String prefix, String? before) {
+    if (value == null || value == before || !value.startsWith(prefix)) {
+      return null;
+    }
+    _logInteraction('校准回执 ← SDK 模型 DP160 $value（推送未到）');
+    return value.substring(prefix.length).trim() == 'ok';
+  }
+
+  /// SDK 设备模型里当前的 DP160（每次现读，不靠推送）；读不到为 null。
+  Future<String?> _currentOpResult(String id) async {
+    final dpId = TuyaConfig.dp['op_result'];
+    if (dpId == null) return null;
+    try {
+      final value = (await _repository.rawDps(id))?[dpId];
+      final text = value == null ? '' : '$value'.trim();
+      return text.isEmpty ? null : text;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 设备的 DP160 `op_result` 回执（`<操作>:<对象>:<结果>`），按设备分发。

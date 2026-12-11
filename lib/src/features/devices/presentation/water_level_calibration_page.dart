@@ -12,6 +12,9 @@ import '../models/water_level_calibration_model.dart';
 /// - 1/4 ~ 3/4 用户做完动作再点按钮，依次发 1 / 2 / 3 采样；2/4、3/4 与上一次采样至少隔 5 秒，
 ///   按钮置灰倒计时；
 /// - 4/4 发 4 计算并保存，`calib:step4` 的结果决定成功 / 失败页；
+/// - 4/4 没等到保存结果（2026-12-11）：设备多半已经保存并退出校准，再发一次 4 只会换来 fail
+///   和「从第 1 步重新开始」。所以不再重发 4，主按钮改为「重新确认」，只去查设备回过的
+///   结果；退出时也不发 5；
 /// - 被拒时重发本步即可，不回第 1 页；保存失败才从头来；
 /// - 退出入口：页头 ←、底部「取消校准」、Android 返回键 / 手势，都走同一个确认框，确认后发 5
 ///   并等 `calib:step5:ok`；
@@ -34,6 +37,9 @@ class _WaterLevelCalibrationPageState extends State<WaterLevelCalibrationPage> {
   /// 1/4 ~ 4/4 的下标（0~3），只在 [_Stage.steps] 时有意义。
   int _stepIndex = 0;
   bool _submitting = false;
+
+  /// 4/4 发了保存却没等到结果：主按钮改为「重新确认」，不再重发 4。
+  bool _saveUnconfirmed = false;
 
   /// 采样间隔倒计时剩余秒数，0 = 可以点。
   int _countdown = 0;
@@ -100,10 +106,9 @@ class _WaterLevelCalibrationPageState extends State<WaterLevelCalibrationPage> {
     final state = FlowerpotScope.of(context);
     final step = _step;
     setState(() => _submitting = true);
-    final result = await state.calibrateWaterLevel(
-      widget.deviceId,
-      step.dpValue,
-    );
+    final result = _saveUnconfirmed
+        ? await state.confirmWaterLevelCalibration(widget.deviceId)
+        : await state.calibrateWaterLevel(widget.deviceId, step.dpValue);
     if (!mounted) return;
     setState(() => _submitting = false);
 
@@ -111,7 +116,22 @@ class _WaterLevelCalibrationPageState extends State<WaterLevelCalibrationPage> {
       // 保存失败：设备显示失败页后回主界面，这次会话已结束，只能从头来。
       if (step.dpValue == 4 && result.code == 'calib_fail') {
         _watchdog?.cancel();
-        setState(() => _stage = _Stage.failed);
+        setState(() {
+          _saveUnconfirmed = false;
+          _stage = _Stage.failed;
+        });
+        return;
+      }
+      // 保存结果没等到：设备可能已经保存并退出校准，不重发 4，改为再查一次。
+      // 设备那边的 3 分钟看门狗此时已无从判断，页面不再按超时回入口。
+      if (result.code == 'save_unconfirmed') {
+        _watchdog?.cancel();
+        setState(() => _saveUnconfirmed = true);
+        showAppMessage(
+          context,
+          '还没收到设备的保存结果，请看设备屏幕；可点「重新确认」再查一次',
+          tone: AppMessageTone.error,
+        );
         return;
       }
       // 其余失败重发本步即可（设备屏会写具体原因）。
@@ -121,7 +141,10 @@ class _WaterLevelCalibrationPageState extends State<WaterLevelCalibrationPage> {
 
     if (step.dpValue == 4) {
       _watchdog?.cancel();
-      setState(() => _stage = _Stage.success);
+      setState(() {
+        _saveUnconfirmed = false;
+        _stage = _Stage.success;
+      });
       return;
     }
     _armWatchdog();
@@ -141,6 +164,20 @@ class _WaterLevelCalibrationPageState extends State<WaterLevelCalibrationPage> {
     if (_submitting) return;
     if (!_inSession) {
       Navigator.of(context).pop(_stage == _Stage.success);
+      return;
+    }
+    // 保存结果没确认：设备多半已保存并退出校准，这时发 5 没有意义，只问一句就走。
+    if (_saveUnconfirmed) {
+      final leave = await showAppConfirmDialog(
+        context,
+        title: '退出校准',
+        message: '还没确认设备是否保存成功。设备屏幕显示成功即已保存；'
+            '显示失败请稍后重新校准，仍停在校准页的约 3 分钟后会自动退出。',
+        confirmLabel: '退出',
+        cancelLabel: '继续确认',
+      );
+      if (!leave || !mounted) return;
+      Navigator.of(context).pop(false);
       return;
     }
     final confirmed = await showAppConfirmDialog(
@@ -223,6 +260,11 @@ class _WaterLevelCalibrationPageState extends State<WaterLevelCalibrationPage> {
         WaterLevelCalibrationVisual.emptyReservoir,
         '水位传感器校准失败',
       ),
+      _ when _saveUnconfirmed => (
+        '还没收到设备的保存结果。\n请看设备屏幕，或点「重新确认」再查一次。',
+        _step.visual,
+        '正在确认水位传感器校准结果',
+      ),
       _ => (_step.instruction, _step.visual, _step.semanticLabel),
     };
     return Column(
@@ -271,6 +313,7 @@ class _WaterLevelCalibrationPageState extends State<WaterLevelCalibrationPage> {
     final primaryLabel = switch (_stage) {
       _Stage.success => '完成',
       _Stage.failed => '重新开始',
+      _ when _saveUnconfirmed => '重新确认',
       _ =>
         _countdown > 0
             ? '${_step.primaryActionLabel}（${_countdown}s）'
@@ -296,7 +339,7 @@ class _WaterLevelCalibrationPageState extends State<WaterLevelCalibrationPage> {
             const SizedBox(height: AppSpacing.sm),
             AppOutlinedButton(
               key: const Key('calibration-cancel-button'),
-              label: '取消校准',
+              label: _saveUnconfirmed ? '退出' : '取消校准',
               onPressed: _submitting ? null : _requestExit,
             ),
           ],

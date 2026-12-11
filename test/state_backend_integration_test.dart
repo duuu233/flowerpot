@@ -78,31 +78,7 @@ void main() {
     expect(events, <String>['tuya:116=mint_en']);
   });
 
-  test('water calibration sends 0 through 3 and cancel 5, never 4', () async {
-    final events = <String>[];
-    final state = FlowerpotState(repository: _RecordingTuya(events));
-    addTearDown(state.dispose);
-
-    for (var step = 0; step < 4; step++) {
-      expect(
-        (await state.calibrateWaterLevel('device-1', step)).success,
-        isTrue,
-      );
-    }
-    expect(
-      (await state.cancelWaterLevelCalibration('device-1')).success,
-      isTrue,
-    );
-
-    expect(events, <String>[
-      'tuya:140=step0',
-      'tuya:140=step1',
-      'tuya:140=step2',
-      'tuya:140=step3',
-      'tuya:140=step5',
-    ]);
-    expect(events, isNot(contains('tuya:140=step4')));
-  });
+  // 水位校准用例（含回执）见 state_water_calibration_test.dart。
 
   test('116 报 -1 就是没有植物，缓存里的那一株也要清掉', () async {
     final tuya = MockTuyaRepository(latency: Duration.zero);

@@ -522,11 +522,19 @@ final class FlowerpotTuyaBridge: NSObject {
   private func publishDps(_ args: [String: Any], _ result: @escaping FlutterResult) {
     guard let id = args["deviceId"] as? String,
           let dps = args["dps"] as? [String: Any],
-          let device = ThingSmartDevice(deviceId: id) else {
+          let device = watched[id] ?? ThingSmartDevice(deviceId: id) else {
       sdkError(result, code: "bad_args", message: "设备参数错误")
       return
     }
-    device.publishDps(dps, success: { result(nil) }, failure: { error in self.fail(result, error) })
+    // 闭包捕获 device（同 publishDpsWithMode）：原来每次新建一个临时实例又不持有，方法一返回
+    // 就可能被释放，下发回调迟到或不回，Dart 侧一直等着（2026-12-11 水位校准排查）。
+    device.publishDps(dps, success: { [device] in
+      _ = device
+      result(nil)
+    }, failure: { [device] error in
+      _ = device
+      self.fail(result, error)
+    })
   }
 
   /// 指定通道下发（割草机：Wi-Fi 在线走云端 / 局域网，离线降级蓝牙时走 Auto）。

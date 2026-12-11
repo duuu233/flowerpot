@@ -1,5 +1,6 @@
 # 本地操作更新记录
 
+- [2026-12-11 水位校准保存回执没等到时改为确认设备结果](2026-12/2026-12-11-water-calibration-save-confirm.md)：iPhone 上设备已保存成功、App 没在 10 秒内收到 `calib:step4:ok`，用户重点「完成校准」重发 step4，设备已退出校准回 fail，App 弹「从第 1 步重新开始」；现推送没到时读 SDK 设备模型里的 DP160（与下发前不同才算），保存步再请设备 0x08 重报并多等 10 秒，仍无则页面改「重新确认」（只查不重发 step4、退出不发 step5）；iOS 花盆 `publishDps` 持有设备实例；新增 6 个用例、删去从未模拟回执的旧用例；未编译、未运行测试。
 - [2026-12-09 iOS 查新固件改用 checkFirmwareUpgrade](2026-12/2026-12-09-ios-ota-check-firmware-upgrade.md)：iOS 查新固件原用已废弃的 `getFirmwareUpgradeInfo`（只返回普通固件），按涂鸦文档换成推荐的 `checkFirmwareUpgrade`（普通 + PID 版本固件），与 `startFirmwareUpgrade:` 配套；OTA 日志每条固件加 `upgradeMode`；发起、进度、终态逻辑不变，不能据此认定提速；未编译、未真机。
 - [2026-12-07 割草机时间同步改走 DP121（固件回复 V2）](2026-12/2026-12-07-mower-time-sync-dp121.md)：新固件不再用 DP106 / 107 / 108 / 114，原时间同步页对不了时；改为只收发 DP121（上报读 tz / dst，下发 `{st:0,et:0,t:0,now,tz,dst:255}`，看 DP115）；时间同步页去掉开启 / 时区 / 夏令时，改为手机与割草机时间对比 +「立即同步」；首页打开 / 回前台先 0x08 查询（新增 Android `getDpList` / iOS `getInitiativeQueryDpsInfoWithDpsArray` 桥接），按实时收到的 DP121 比较：无计划只差时间直接校时，时区不同或有计划提醒确认，只有夏令时不一致与半点时区不提醒，取消当天不再提醒；计划卡、手动计划起止、启动 18:00 按机器时间（tz + dst）；平台 DP121 须可下发；未编译、未运行测试、未联调。
 - [2026-12-02 iOS 设备在线口径对齐 Android](2026-12/2026-12-02-ios-online-align-android.md)：iOS 割草机首页在线 / 离线频繁跳——iOS `isOnline` 含蓝牙，首页连上 / 断开蓝牙跟着变；改按 `isCloudOnline || isLocalOnline`，与 Android `getIsOnline`（局域网或云端）一致；未编译、未真机。
