@@ -16,6 +16,16 @@ class OtaTimingTrace {
   DateTime? _previousAt;
   final Set<String> _events = {};
 
+  /// 记录首次观察到跨过各档的时间和实际读数。跳过的百分比不做插值。
+  void recordProgress(int? percent) {
+    if (percent == null || percent < 1 || percent > 100) return;
+    final detail = 'percent=$percent';
+    mark('first_progress', detail: detail);
+    for (final threshold in const [10, 50, 90]) {
+      if (percent >= threshold) mark('progress_$threshold', detail: detail);
+    }
+  }
+
   /// 相同里程碑只记录第一次，重复 SDK 快照不会刷屏或移动时间基线。
   /// 使用 App 接收时间；不能当成固件内部下载、烧录或重启的精确耗时。
   void mark(String event, {String? detail}) {

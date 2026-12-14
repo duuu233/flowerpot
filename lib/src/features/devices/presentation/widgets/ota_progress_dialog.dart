@@ -107,7 +107,11 @@ class _OtaProgressDialogState extends State<_OtaProgressDialog> {
     // 同一拍顺带检查「正在确认升级结果」是否满 3 分钟，到点由状态层收尾。
     _stallTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
-      _state?.checkOtaVerificationDeadline(widget.deviceId);
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        _state?.pollVisibleOtaResult(widget.deviceId);
+      } else {
+        _state?.checkOtaVerificationDeadline(widget.deviceId);
+      }
       setState(() {});
     });
   }

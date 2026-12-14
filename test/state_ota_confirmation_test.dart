@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flowerpot/src/core/config/debug_log_gate.dart';
 import 'package:flowerpot/src/app/flowerpot_app.dart';
 import 'package:flowerpot/src/design_system/design_system.dart';
@@ -21,6 +23,15 @@ class _Repository extends MockTuyaRepository {
   final String productId;
   int starts = 0;
   int checks = 0;
+  int versionReads = 0;
+
+  @override
+  Future<List<String>> firmwareVersions(String deviceId) {
+    versionReads++;
+    return super.firmwareVersions(deviceId);
+  }
+
+  Future<FirmwareUpdate?> Function()? onCheck;
   Future<void> Function()? onStart;
 
   /// 涂鸦检测升级的结果；设为 null 表示云端已没有待装版本（设备其实已升好）。
@@ -57,6 +68,7 @@ class _Repository extends MockTuyaRepository {
   @override
   Future<FirmwareUpdate?> checkFirmware(String deviceId) async {
     checks++;
+    if (onCheck != null) return onCheck!();
     return available;
   }
 
@@ -319,6 +331,57 @@ void main() {
       expect(state.otaProgressFor(_id)!.verifyingVersion, isFalse);
     },
   );
+
+  test('同一台设备并发静默检查只查一次，手动检查仍现查，升级中跳过静默检查', () async {
+    final repository = _Repository();
+    final state = await _state(repository, start: false);
+    addTearDown(state.dispose);
+    final before = repository.checks;
+    await Future.wait([
+      state.refreshFirmwareUpdate(_id),
+      state.refreshFirmwareUpdate(_id),
+    ]);
+    expect(repository.checks, before + 1);
+    await state.checkFirmware(_id);
+    expect(repository.checks, before + 2);
+    await state.upgradeFirmware(_id, _target);
+    await state.refreshFirmwareUpdate(_id);
+    expect(repository.checks, before + 2);
+    await _sdk(repository, status: OtaStatus.success);
+    await state.refreshFirmwareUpdate(_id);
+    expect(repository.checks, before + 3);
+  });
+
+  test('手动检查不复用较早的静默查询，迟到结果不能重新点亮红点', () async {
+    final repository = _Repository();
+    final state = await _state(repository, start: false);
+    addTearDown(state.dispose);
+    final gate = Completer<FirmwareUpdate?>();
+    repository.onCheck = () => gate.future;
+    final older = state.refreshFirmwareUpdate(_id);
+    repository.onCheck = () async => null;
+    expect(await state.checkFirmware(_id), isNull);
+    gate.complete(repository.available);
+    await older;
+    expect(state.hasFirmwareUpdate(_id), isFalse);
+  });
+
+  test('重复和倒退的百分比不刷新页面，安装和终态仍通知', () async {
+    final repository = _Repository();
+    final state = await _state(repository);
+    addTearDown(state.dispose);
+    await _sdk(repository, percent: 32);
+    var changes = 0;
+    state.addListener(() => changes++);
+    await _sdk(repository, percent: 32);
+    await _sdk(repository, percent: 30);
+    expect(changes, 0);
+    await _sdk(repository, stage: OtaStage.installing);
+    expect(changes, 1);
+    await _sdk(repository, status: OtaStatus.success);
+    expect(state.otaProgressFor(_id)!.status, OtaStatus.success);
+    expect(changes, greaterThan(1));
+  });
 
   group('SDK 当前设备模型现读核验', () {
     test(
@@ -740,6 +803,47 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('前台核验弹层一秒内读到已更新的本机版本，无需等待三秒或请求云端', (tester) async {
+    var now = DateTime(2026);
+    final repository = _Repository()
+      ..firmwareVersionsByDevice[_id] = ['1.0.0'];
+    // 订阅、版本基线和进度事件均留在模拟时钟里，避免跨时钟等待。
+    await repository.login(
+      account: 'mock-user',
+      credential: 'demo',
+      region: LoginRegion.domestic,
+      verificationCode: false,
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final state = await _state(repository, clock: () => now);
+    addTearDown(state.dispose);
+    repository.pushOtaProgress(
+      const OtaProgress(deviceId: _id, status: OtaStatus.running, percent: 98),
+    );
+    await tester.pump();
+    repository.pushOtaProgress(
+      const OtaProgress(deviceId: _id, status: OtaStatus.failed),
+    );
+    await tester.pump();
+    await _pumpDialog(tester, state);
+    expect(find.byKey(const Key('ota-progress-dialog')), findsOneWidget);
+    expect(tester.binding.lifecycleState, AppLifecycleState.resumed);
+    expect(state.authenticated, isTrue);
+    final checks = repository.checks;
+    final reads = repository.versionReads;
+    expect(state.otaProgressFor(_id)!.verifyingVersion, isTrue);
+    repository.firmwareVersionsByDevice[_id] = [_target];
+    now = now.add(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(repository.versionReads, reads + 1);
+    expect(state.otaProgressFor(_id)!.status, OtaStatus.success);
+    expect(repository.checks, checks);
+    expect(repository.starts, 1);
+    state.pauseDeviceWatch();
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'open dialog concludes as timeout at 3 minutes and recheck asks Tuya again',

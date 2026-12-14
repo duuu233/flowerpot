@@ -365,6 +365,7 @@ void main() {
       }
       expect(find.byKey(const Key('ota-progress-dialog')), findsOneWidget);
       expect(repository.startCalls, 1);
+      final checksBeforeSuccess = repository.checkCalls;
       repository.pushOtaProgress(
         OtaProgress(deviceId: id, status: OtaStatus.success),
       );
@@ -373,6 +374,7 @@ void main() {
       await tester.tap(find.byKey(const Key('ota-progress-close')));
       await tester.pumpAndSettle();
       expect(find.text(reminder, skipOffstage: false), findsNothing);
+      expect(repository.checkCalls, checksBeforeSuccess);
       expect(tester.takeException(), isNull);
     });
   }
@@ -622,6 +624,7 @@ void main() {
       tester,
       FirmwareUpgradeType.check,
       repository: repo,
+      realSettings: true, // 初始化设备事件订阅，离线和上线推送才会到达状态层。
     );
     final id = state.devices.single.id;
     await open(tester, AppRoutes.deviceSettings, id);

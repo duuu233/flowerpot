@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../../state.dart';
+import '../../tuya/tuya_models.dart' show OtaStatus;
 import '../../tuya/ota_progress_layer.dart';
 import '../../tuya/tuya_raw.dart';
 import 'mower_dp.dart';
@@ -490,6 +491,10 @@ class MowerDevice extends ChangeNotifier {
     }
     // 已关机 = 断电了，蓝牙也连不上，别每几秒去连一次。
     if (state.isMowerShutdown(id)) return;
+    // 升级时保留已有连接和 Wi-Fi 掉线后的蓝牙兜底，避免额外发起后台连接。
+    if (wifiLinked && state.otaProgressFor(id)?.status == OtaStatus.running) {
+      return;
+    }
     final wifiDropped = wifiBefore && !wifiLinked;
     if (wifiDropped) {
       state.logMowerInteraction('离线 ⚠ 割草机 Wi-Fi 通道断开，主动降级连接蓝牙');

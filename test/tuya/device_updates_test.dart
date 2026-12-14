@@ -147,6 +147,37 @@ void main() {
   });
 
   group('MethodChannelTuyaRepository.deviceUpdates', () {
+    test('OTA 日志和进度不重放设备快照，真实在线和 DP 消息仍生效', () async {
+      final updates = <DeviceUpdate>[];
+      final events = <OtaProgress>[];
+      final devices = repository.deviceUpdates.listen(updates.add);
+      final ota = repository.otaUpdates.listen(events.add);
+      addTearDown(devices.cancel);
+      addTearDown(ota.cancel);
+      await repository.getDevices();
+
+      for (var percent = 1; percent <= 100; percent++) {
+        await emit({'type': 'otaLog', 'deviceId': 'dev-1', 'line': 'status'});
+        await emit({
+          'deviceId': 'dev-1',
+          'ota': {'status': 'running', 'percent': percent},
+        });
+      }
+      expect(events, hasLength(100));
+      expect(events.last.percent, 100);
+      expect(updates.length, 0);
+      await emit({'deviceId': 'dev-1', 'online': false});
+      await emit({
+        'deviceId': 'dev-1',
+        'dps': {'148': '1.1.0'},
+        'ota': {'status': 'success'},
+      });
+      expect(updates, hasLength(2));
+      expect(updates.first.device!.online, isFalse);
+      expect(updates.last.reportedDps[148], '1.1.0');
+      expect(events.last.status, OtaStatus.success);
+    });
+
     test('merges a reported DP into the last known device', () async {
       final updates = <DeviceUpdate>[];
       final subscription = repository.deviceUpdates.listen(updates.add);

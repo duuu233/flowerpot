@@ -29,6 +29,22 @@ void main() {
     },
   );
 
+  test('进度跳档只记首次实际读数，重复、倒退和非法值不影响计时', () {
+    var now = DateTime(2026);
+    final lines = <String>[];
+    final trace = OtaTimingTrace(attempt: 1, clock: () => now, emit: lines.add);
+    for (final value in [null, -1, 0, 101, 1, 15, 15, 10, 93]) {
+      trace.recordProgress(value);
+      now = now.add(const Duration(seconds: 1));
+    }
+    expect(lines, hasLength(4));
+    expect(lines[0], contains('event=first_progress elapsedMs=4000'));
+    expect(lines[1], contains('event=progress_10 elapsedMs=5000'));
+    expect(lines[2], contains('event=progress_50 elapsedMs=8000'));
+    expect(lines[3], contains('event=progress_90 elapsedMs=8000'));
+    expect(lines[3], endsWith('percent=93'));
+  });
+
   test('an adjusted wall clock cannot emit negative elapsed durations', () {
     var now = DateTime(2026, 10, 20, 10);
     final lines = <String>[];

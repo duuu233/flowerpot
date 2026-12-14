@@ -22,6 +22,7 @@ import 'tuya/tuya_gallery_codec.dart';
 import 'tuya/tuya_history_codec.dart';
 import 'tuya/tuya_memorial_codec.dart';
 import 'tuya/tuya_models.dart';
+import 'tuya/ota_progress_layer.dart';
 import 'tuya/ota_timing_trace.dart';
 import 'tuya/tuya_repository.dart';
 
@@ -113,6 +114,9 @@ class FlowerpotState extends ChangeNotifier {
   /// 正在走升级入口（问云端 / 发起升级）的设备。花盆「固件版本更新」和割草机「设备升级」
   /// 两行的转圈、以及入口的防连点都看它，见 `runFirmwareUpgrade`。
   final Set<String> _firmwareChecking = <String>{};
+
+  /// 同设备并发的静默检查共享请求，完成后不缓存。
+  final Map<String, Future<FirmwareUpdate?>> _firmwareQueries = {};
 
   /// [probeWifi] 自己的重入保护，见那里的说明。
   bool _wifiScanning = false;
@@ -3850,11 +3854,17 @@ class FlowerpotState extends ChangeNotifier {
   Future<FirmwareUpdate?> checkFirmware(String id) async {
     _requireDeviceOnline(id);
     final FirmwareUpdate? update;
+    // 手动入口始终发起新查询。旧的静默结果不能覆盖后来的检查或升级结果。
+    final request = _repository.checkFirmware(id);
+    _firmwareQueries[id] = request;
     try {
-      update = await _repository.checkFirmware(id);
+      update = await request;
+      if (!identical(_firmwareQueries[id], request)) return null;
     } catch (error) {
       OtaDebugLog.app('检查固件失败：${_otaError(error)}', deviceId: id);
       rethrow;
+    } finally {
+      if (identical(_firmwareQueries[id], request)) _firmwareQueries.remove(id);
     }
     OtaDebugLog.app(
       update == null
@@ -3881,8 +3891,15 @@ class FlowerpotState extends ChangeNotifier {
   /// toast 只会像是页面自己坏了。真正需要交代结果的是用户点「固件版本更新」
   /// 那一次，那条路径仍然照常报错。
   Future<void> refreshFirmwareUpdate(String id) async {
+    final progress = _otaProgress[id];
+    if (progress != null &&
+        progress.status == OtaStatus.running &&
+        !progress.verifyingVersion &&
+        !otaStalled(id)) {
+      return;
+    }
     try {
-      await checkFirmware(id);
+      await (_firmwareQueries[id] ?? checkFirmware(id));
     } catch (_) {
       // 查不到就当作「这次没查到新版本」，保留上一次的结论。
     }
@@ -3952,6 +3969,7 @@ class FlowerpotState extends ChangeNotifier {
       '当前 ${deviceById(id)?.firmwareVersion}',
       deviceId: id,
     );
+    _firmwareQueries.remove(id);
     _reportedOtaVersion.remove(id);
     _otaVerificationStartedAt.remove(id);
     _otaInterruptedAt.remove(id);
@@ -4066,6 +4084,18 @@ class FlowerpotState extends ChangeNotifier {
   /// 核验已到点的顺带收尾（[checkOtaVerificationDeadline]）。
   void refreshOtaResult(String deviceId) {
     checkOtaVerificationDeadline(deviceId);
+    _scheduleOtaProbe(deviceId);
+  }
+
+  /// 进度弹层每秒已有一拍。仅前台安装 / 核验时补读本机模型，不再发云端请求。
+  void pollVisibleOtaResult(String deviceId) {
+    checkOtaVerificationDeadline(deviceId);
+    if (_onlinePoll == null ||
+        _otaProgress[deviceId]?.status != OtaStatus.running ||
+        otaStalled(deviceId) ||
+        _otaProbing.contains(deviceId)) {
+      return;
+    }
     _scheduleOtaProbe(deviceId);
   }
 
@@ -5368,8 +5398,8 @@ class FlowerpotState extends ChangeNotifier {
     if (incoming.stage != null) {
       timing?.mark('stage_${incoming.stage!.name}');
     }
-    if ((incoming.percent ?? 0) > 0 && (incoming.percent ?? 0) <= 100) {
-      timing?.mark('first_progress', detail: 'percent=${incoming.percent}');
+    if (incoming.status == OtaStatus.running) {
+      timing?.recordProgress(incoming.percent);
     }
     var progress = incoming;
     final previousStage = previous?.displayStage;
@@ -5415,6 +5445,11 @@ class FlowerpotState extends ChangeNotifier {
         verifyingVersion: previous?.verifyingVersion ?? false,
         message: previous?.verifyingVersion == true ? previous?.message : null,
       );
+      if (previous != null &&
+          previous.percent == progress.percent &&
+          previous.stage == progress.stage) {
+        return;
+      }
     }
     _otaProgress[progress.deviceId] = progress;
     OtaDebugLog.app('合并后 ${_otaDescribe(progress)}', deviceId: progress.deviceId);
@@ -5444,6 +5479,7 @@ class FlowerpotState extends ChangeNotifier {
     }
     if (progress.status == OtaStatus.success) {
       // 装上了就不再是「待装」，小红点跟着灭掉。
+      _firmwareQueries.remove(progress.deviceId);
       _availableFirmware.remove(progress.deviceId);
       _otaInterruptedAt.remove(progress.deviceId);
       final target = _pendingOtaVersion.remove(progress.deviceId);
@@ -5687,6 +5723,7 @@ class FlowerpotState extends ChangeNotifier {
       _dpReportRevisions.remove(removedId);
       _liveSamples.remove(removedId);
       clearOtaProgress(removedId);
+      _firmwareQueries.remove(removedId);
       _availableFirmware.remove(removedId);
       if (_selectedDeviceId == removedId) {
         _selectedDeviceId = _devices.firstOrNull?.id;
@@ -5776,6 +5813,7 @@ class FlowerpotState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _firmwareQueries.clear();
     _sessionEpoch++;
     _onlinePoll?.cancel();
     _onlinePoll = null;
@@ -6100,16 +6138,23 @@ class FlowerpotState extends ChangeNotifier {
         _onlinePoll = null;
         return;
       }
-      unawaited(_pollOnlineStates());
+      unawaited(_pollOnlineStates(periodic: true));
     });
   }
 
   /// 把 SDK 缓存里的在线标志对一遍，不一致就更正并记一条日志。
-  Future<void> _pollOnlineStates() async {
+  Future<void> _pollOnlineStates({bool periodic = false}) async {
     if (!authenticated || _devices.isEmpty) return;
     // 推送漏了（MQTT 重连、切后台回来）时 OTA 结果也靠这一拍补读。
     for (final id in _otaProgress.keys.toList()) {
       checkOtaVerificationDeadline(id);
+      // 前台弹层已每秒检查，三秒定时器不重复读。回前台、停滞和迟到核验仍照常补读。
+      if (periodic &&
+          OtaProgressLayer.isOpenFor(id) &&
+          _otaProgress[id]?.status == OtaStatus.running &&
+          !otaStalled(id)) {
+        continue;
+      }
       _scheduleOtaProbe(id);
     }
     // 网络恢复没有单独的监听：断网期间这一拍照样在跑，问 SDK 失败就等下一拍
@@ -6347,6 +6392,7 @@ class FlowerpotState extends ChangeNotifier {
     _otaInterruptedAt.clear();
     _otaResumeCheckedAt.clear();
     _otaResuming.clear();
+    _firmwareQueries.clear();
     _availableFirmware.clear();
     _mowerShutdown.clear();
     _clearMowerMachineLogs();

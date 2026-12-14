@@ -57,6 +57,7 @@ void main() {
     await tester.pump();
     expect(state.sent, hasLength(1));
     device.release(oldOwner);
+    state.snapshot = () async => {MowerDp.status: MowerStatus.paused.code};
     await device.bind(state, owner: Object(), deviceId: _id);
     state.send = (_) async => const ActionResult(true, 'ok');
     device.setSwitch(state, on: true);
@@ -115,6 +116,25 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('升级中 Wi-Fi 可用时暂停后台蓝牙重连，掉线及结束后仍能重连', (tester) async {
+    final state = _state();
+    final device = MowerDevice.instance;
+    await device.bind(state, owner: Object(), deviceId: _id);
+    await device.refreshLink(state);
+    state.ota = const OtaProgress(deviceId: _id, status: OtaStatus.running);
+    state.link = () async => {'ble': false, 'wifi': true};
+    await device.refreshLink(state, autoConnect: true, force: true);
+    expect(state.connects, 0);
+    expect(device.wifiLinked, isTrue);
+    state.link = () async => {'ble': false, 'wifi': false};
+    await device.refreshLink(state, autoConnect: true);
+    expect(state.connects, 1);
+    state.ota = const OtaProgress(deviceId: _id, status: OtaStatus.success);
+    state.link = () async => {'ble': false, 'wifi': true};
+    await device.refreshLink(state, autoConnect: true, force: true);
+    expect(state.connects, 2);
+  });
+
   testWidgets('并发刷新合并查询，蓝牙连接异常后允许下次重试', (tester) async {
     final state = _state();
     final device = MowerDevice.instance;
@@ -141,6 +161,7 @@ void main() {
 
   testWidgets('回显超时后的快照异常不会逃出计时器', (tester) async {
     final state = _state();
+    state.snapshot = () async => {MowerDp.status: MowerStatus.paused.code};
     final device = MowerDevice.instance;
     await device.bind(state, owner: Object(), deviceId: _id);
     device.setSwitch(state, on: true);
@@ -342,6 +363,15 @@ class _ControlledState extends FlowerpotState {
         ({String deviceId, Set<int> changedDps, Map<int, Object?> reportedDps})
       >.broadcast();
   final sent = <Map<int, Object>>[];
+  OtaProgress? ota;
+
+  // 本组模拟已连接的割草机，指令测试需要通过真实的在线门禁。
+  @override
+  bool isDeviceOnline(String id) => id == _id;
+
+  @override
+  OtaProgress? otaProgressFor(String deviceId) => deviceId == _id ? ota : null;
+
   int connects = 0;
   bool disposed = false;
 

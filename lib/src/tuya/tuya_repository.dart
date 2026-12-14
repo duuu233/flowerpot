@@ -605,6 +605,14 @@ class MethodChannelTuyaRepository implements TuyaRepository {
       return DeviceUpdate.removed(deviceId);
     }
 
+    // OTA 进度和日志也带 deviceId。只有真正的设备消息才合并快照，
+    // 否则每条升级消息都会重放旧在线状态、刷新整页并触发版本核验。
+    if (event['device'] is! Map &&
+        event['dps'] is! Map &&
+        event['online'] is! bool) {
+      return null;
+    }
+
     final snapshot = _snapshots[deviceId];
     // A push for a device this session never listed. There is no snapshot to
     // merge into, and inventing one would drop every field the event omits;

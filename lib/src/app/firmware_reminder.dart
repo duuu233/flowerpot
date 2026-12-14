@@ -89,11 +89,11 @@ class FirmwareReminderHost extends StatefulWidget {
 }
 
 class _FirmwareReminderHostState extends State<FirmwareReminderHost> {
-  /// 上一次现问涂鸦时所在的设备页、设备和当时的固件版本。三者有一个变了就重新问；
-  /// 离开设备页或设备离线时清空，回来 / 重新上线后再问。
+  /// 进页面、重新上线或设备版本变化时重新问。仅跳过本页升级成功引起的版本变化。
   Object? _checkedPage;
   String? _checkedDevice;
   String? _checkedVersion;
+  OtaProgress? _checkedSuccess;
 
   /// 这次进设备面板已经点过「取消」的设备。离开设备页就清掉。
   final Set<String> _remindDismissed = <String>{};
@@ -181,6 +181,7 @@ class _FirmwareReminderHostState extends State<FirmwareReminderHost> {
       _checkedPage = null;
       _checkedDevice = null;
       _checkedVersion = null;
+      _checkedSuccess = null;
       return;
     }
     if (name == AppRoutes.deviceOtherSettings) return;
@@ -195,12 +196,18 @@ class _FirmwareReminderHostState extends State<FirmwareReminderHost> {
     if (running) return;
 
     final version = state.deviceById(deviceId)?.firmwareVersion;
-    if (!identical(_checkedPage, page) ||
-        _checkedDevice != deviceId ||
-        _checkedVersion != version) {
+    final progress = state.otaProgressFor(deviceId);
+    final success = progress?.status == OtaStatus.success ? progress : null;
+    final samePage = identical(_checkedPage, page) && _checkedDevice == deviceId;
+    // 本页刚确认了新版本。此刻再问一次可能读到云端尚未撤掉的同一条升级。
+    final justInstalled =
+        samePage && success != null && !identical(success, _checkedSuccess);
+    _checkedSuccess = success;
+    if (!samePage || _checkedVersion != version) {
       _checkedPage = page;
       _checkedDevice = deviceId;
       _checkedVersion = version;
+      if (justInstalled) return;
       await state.refreshFirmwareUpdate(deviceId);
       // 结论没变时状态层不会通知，自己再看一遍。
       _dirty = true;
