@@ -574,6 +574,27 @@ void main() {
     device.resetForTest();
   });
 
+  testWidgets('DP113 旧快照晚于开机上报返回，不能重新标成已关机', (tester) async {
+    final repository = _DelayedShutdownRepository();
+    final state = await _state(repository);
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower(), changedDps: {MowerDp.shutdownReport}),
+    );
+    await tester.pump();
+    expect(repository.readStarted, isTrue);
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(
+        _mower(),
+        changedDps: {MowerDp.shutdownReport},
+        reportedDps: {MowerDp.shutdownReport: false},
+      ),
+    );
+    await tester.pump();
+    repository.snapshot.complete({MowerDp.shutdownReport: true});
+    await tester.pump();
+    expect(state.isMowerShutdown(_mowerId), isFalse);
+  });
+
   testWidgets('DP113 首报 false 丢了：离线过又上线也算开机，清掉「已关机」', (tester) async {
     final repository = _MowerRepository()
       ..rawDpsByDevice[_mowerId] = <int, Object?>{
@@ -695,6 +716,17 @@ Future<FlowerpotState> _state(MockTuyaRepository repository) async {
   await state.refreshDevices();
   state.pauseDeviceWatch();
   return state;
+}
+
+class _DelayedShutdownRepository extends _MowerRepository {
+  final snapshot = Completer<Map<int, Object?>?>();
+  bool readStarted = false;
+
+  @override
+  Future<Map<int, Object?>?> rawDps(String deviceId) {
+    readStarted = true;
+    return snapshot.future;
+  }
 }
 
 class _DelayedLinkRepository extends _MowerRepository {

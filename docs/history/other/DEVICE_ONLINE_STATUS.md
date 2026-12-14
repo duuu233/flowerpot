@@ -2,7 +2,7 @@
 
 > 文档类型：Product / Integration Contract
 > 状态：Active
-> 最后核验：2026-12-02（iOS 在线改按 isCloudOnline || isLocalOnline，与 Android getIsOnline 同口径，不含蓝牙；未编译、未真机）；2026-12-01（列表与割草机首页状态胶囊：离线优先，在线叠 DP113 已关机；未运行测试）；2026-10-21（在线轮询3秒、清单刷新逐项合并；未真机、未运行测试）
+> 最后核验：2026-12-14（iOS SDK 当前模型和通道判断，实时 DP113 优先，待真机）；2026-12-02（iOS 在线改按 isCloudOnline || isLocalOnline，与 Android getIsOnline 同口径，不含蓝牙；未编译、未真机）；2026-12-01（列表与割草机首页状态胶囊：离线优先，在线叠 DP113 已关机；未运行测试）；2026-10-21（在线轮询3秒、清单刷新逐项合并；未真机、未运行测试）
 > 适用范围：花盆与割草机设备列表及共享在线字段
 
 ## 唯一来源
@@ -13,22 +13,24 @@
 - 前台每 3 秒读涂鸦 SDK 缓存（2026-10-21 由 8 秒缩短），回前台同步缓存及清单。读失败、无记录保留最后收到的 SDK 状态，不把未知改成离线。
 - 已移除 20 秒 `requestWifiSignal` 探测调度及连续两次超时判离线逻辑；该原生能力仍可用，但不参与在线状态维护。
 - SDK 查询不能覆盖查询发起后收到的新 SDK 快照/推送，旧登录会话的迟到查询丢弃。设备清单查询期间来过推送时，只把那几个DP/在线值叠到新清单上，其余字段仍用这次 SDK 新值（2026-10-21，此前整台退回旧快照）；状态层只保护清单返回之后才到的推送。Repository 同步 SDK 在线查询结果到 DP 合并快照，DP-only 报文不恢复旧在线值。
-- `online` = 设备经云端或局域网在线，**不含蓝牙**，两端同一口径（2026-12-02 用户：iOS 跟 Android 对齐）。Android `DeviceBean.getIsOnline` 按涂鸦文档即「局域网或云端在线」；iOS `ThingSmartDeviceModel.isOnline` 按涂鸦文档是 Wi-Fi / 局域网 / 蓝牙任一，割草机首页连上、断开蓝牙时 iOS 在线 / 离线来回跳，所以 iOS 改取 SDK 模型的 `isCloudOnline || isLocalOnline`（两个属性都读不到时退回 `isOnline`）。仍只用涂鸦 SDK 的值，不用 App 自己的判断。蓝牙连没连只用于图标与下发通道（`deviceLinkState`）。
+- Android 用 `getDeviceBean(id).getIsOnline()` 和 `onStatusChanged`。iOS 使用 `ThingSmartDeviceModel.deviceModelWithDeviceID:` 读取当前模型，找不到时用清单或监听模型，轮询没有模型则跳过。`isOnline=false` 直接离线；总在线且 `onlineType` 非零时须有 Wi-Fi 或 LAN 位，只有蓝牙不算。总在线但通道位为零时查 `isCloudOnline` 和 `isLocalOnline`，两者都未置位时仅在 SDK 明确报告蓝牙未连接的情况下按双模 Wi-Fi 在线。此兼容路径及实际 SDK 状态传播时序待 iPhone 核验。
 
 ## 双端桥接
 
 | 平台 | 设备清单与状态 | 限制 |
 | --- | --- | --- |
 | Android | `DeviceBean.getIsOnline/isOnline`、`IDevListener.onStatusChanged`、`deviceOnlineStates` | `onNetworkStatusChanged` 的网络可用值不写入设备 `online`；DP 更新不合成在线值 |
-| iOS | `ThingSmartDeviceModel.isCloudOnline || isLocalOnline`（2026-12-02 前为 `isOnline`，含蓝牙）、`deviceInfoUpdate`、`deviceOnlineUpdate`、`deviceOnlineStates`、设备清单 | 三处来源共用 `FlowerpotTuyaBridge.deviceOnline`；仅转发 SDK 模型字段，不根据本地网络或 DP 推断；未 Xcode 编译 |
+| iOS | `deviceOnlineUpdate` 读当次上报，清单、设备信息和前台查询按 ID 取当前模型 | 统一使用 `DeviceNetworkStatus.online`，缺少当前模型时保留可用的 SDK 来源 |
 
-官方契约参考：[Android 设备回调](https://developer.tuya.com/en/docs/app-development/devicemanage?id=Ka6ki8r2rfiuu)、[iOS 设备模型](https://developer.tuya.com/en/docs/app-development/ios-saas-commercial-lighting-device-manager?id=Kampuheit31oz)、[iOS Delegate 接口](https://tuya.github.io/tuyasmart_home_ios_sdk_api_reference/ios-arm64_2_thing_smart_device_core_kit_8framework_2_headers_2_thing_smart_device_8h_source.html)。
+官方契约参考：[Android 设备回调](https://developer.tuya.com/en/docs/app-development/devicemanage?id=Ka6ki8r2rfiuu)、[iOS 设备模型](https://developer.tuya.com/cn/docs/app-development/device?id=Ka5cgmmjr46cp)、[iOS Delegate 接口](https://tuya.github.io/tuyasmart_home_ios_sdk_api_reference/ios-arm64_2_thing_smart_device_core_kit_8framework_2_headers_2_thing_smart_device_8h_source.html)。
 
 ## 列表与控制
 
+割草机实时 DP113 直接读取本次上报值。只有变化编号而没有值时才补读快照，迟到的快照不能盖过较新的开关机上报。详见[实施记录](../2026-12/2026-12-14-ios-device-online.md)。
+
 列表状态胶囊的在线/离线只取 SDK online。2026-12-01 产品：割草机报过 DP113 关机（`isMowerShutdown`）且 SDK 仍在线时胶囊写「已关机」（灰色），SDK 离线时优先写「离线」；割草机首页状态胶囊同一优先级（离线 → 「离线」，在线 → 已关机或 DP5 工作状态），两页一致。DP113 不改写 online 本身；控制页仍按设备上报保留已关机提示和命令安全门禁。花盆离线不可进控制页；割草机离线仍允许进入、导航与编辑，控制和保存按钮不按online禁用；点击提交弹「设备已离线」，留在当前页面，不发DP、不清参数表单草稿。真实命令和SDK通道结果不作成功伪装。
 
-割草机发命令时通道选择依据 `deviceLinkState` 返回的 SDK Wi-Fi/LAN/MQTT/Cloud/BLE 值，不再受本地探测不可达集合影响。列表总在线值和控制页的独立 Wi-Fi/BLE 图标职责不同；本轮没有补齐 iOS `deviceLinkState`，原有能力缺口仍由 `MOWER_DP_GAP_REPORT.md` 维护。
+割草机下发按 `deviceLinkState` 的云端、局域网和蓝牙信息选通道。iOS Wi-Fi 状态使用与列表相同的判断，蓝牙连接状态单独读取。
 
 ## DP实时更新（2026-10-20）
 

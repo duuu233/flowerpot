@@ -2,6 +2,35 @@ import XCTest
 @testable import Runner
 
 final class RunnerTests: XCTestCase {
+  func testNetworkStatusUsesSDKChannels() {
+    for type: UInt in [1, 2, 5, 6] {
+      XCTAssertTrue(DeviceNetworkStatus.online(
+        aggregate: true, type: type, cloud: false, lan: false, ble: true
+      ))
+    }
+    // 蓝牙独占时忽略陈旧的云端和 LAN 标记。
+    XCTAssertFalse(DeviceNetworkStatus.online(
+      aggregate: true, type: 4, cloud: true, lan: true, ble: true
+    ))
+    XCTAssertFalse(DeviceNetworkStatus.online(
+      aggregate: false, type: 0, cloud: true, lan: true, ble: false
+    ))
+  }
+
+  func testNetworkStatusWithoutChannelDetail() {
+    XCTAssertTrue(DeviceNetworkStatus.online(
+      aggregate: true, type: 0, cloud: true, lan: false, ble: true
+    ))
+    XCTAssertTrue(DeviceNetworkStatus.online(
+      aggregate: true, type: 0, cloud: false, lan: true, ble: nil
+    ))
+    for ble: Bool? in [false, true, nil] {
+      XCTAssertEqual(DeviceNetworkStatus.online(
+        aggregate: true, type: 0, cloud: false, lan: false, ble: ble
+      ), ble == false)
+    }
+  }
+
   func testCallbackAndPollOnlyForwardNewProgress() {
     let session = OtaSession(component: 9)
     XCTAssertTrue(session.shouldForwardProgress(stage: 2, percent: 42))

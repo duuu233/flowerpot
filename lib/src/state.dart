@@ -1846,9 +1846,26 @@ class FlowerpotState extends ChangeNotifier {
   bool isMowerShutdown(String deviceId) => _mowerShutdown.containsKey(deviceId);
 
   /// 实时上报里带了 DP113：true 置位（连发的 9 次只认第一次），false 清掉。
-  Future<void> _noteMowerShutdownReport(SmartPlanterDevice device) async {
-    final dps = await _repository.rawDps(device.id);
-    final flag = _dpFlag(dps?[MowerDp.shutdownReport]);
+  Future<void> _noteMowerShutdownReport(
+    SmartPlanterDevice device,
+    Map<int, Object?> reportedDps,
+  ) async {
+    const dp = MowerDp.shutdownReport;
+    // 关机到断电只有很短的时间，SDK 快照可能还停在上次开机的 false。
+    Object? value = reportedDps[dp];
+    if (!reportedDps.containsKey(dp)) {
+      // 兼容只带变化编号的事件。读取期间有更新的上报时，旧快照作废。
+      final epoch = _sessionEpoch;
+      final revision = dpReportRevision(device.id, dp);
+      final dps = await _repository.rawDps(device.id);
+      if (epoch != _sessionEpoch ||
+          revision != dpReportRevision(device.id, dp) ||
+          deviceById(device.id) == null) {
+        return;
+      }
+      value = dps?[dp];
+    }
+    final flag = _dpFlag(value);
     if (flag == null) return;
     if (flag) {
       if (_mowerShutdown.containsKey(device.id)) return;
@@ -1892,8 +1909,12 @@ class FlowerpotState extends ChangeNotifier {
         continue;
       }
       if (deviceById(device.id)?.online ?? true) continue;
+      final revision = dpReportRevision(device.id, MowerDp.shutdownReport);
       final dps = await _repository.rawDps(device.id);
       if (epoch != _sessionEpoch) return;
+      if (revision != dpReportRevision(device.id, MowerDp.shutdownReport)) {
+        continue;
+      }
       if (_dpFlag(dps?[MowerDp.shutdownReport]) != true) continue;
       // 等快照的这一下里可能已经上线了，再看一次。
       if (deviceById(device.id)?.online ?? true) continue;
@@ -5237,9 +5258,6 @@ class FlowerpotState extends ChangeNotifier {
           reportedDps: update.reportedDps,
         ));
         unawaited(_recordMowerMachineUpdate(update));
-        if (update.changedDps.contains(MowerDp.shutdownReport)) {
-          unawaited(_noteMowerShutdownReport(device));
-        }
         return;
       }
       if (device != null) {
@@ -5699,8 +5717,11 @@ class FlowerpotState extends ChangeNotifier {
     // 割草机的 DP116 是升级状态，当成植物 id 去后端查只会白发请求。
     if (isMowerDevice(device)) {
       _devices[index] = device;
-      _confirmOtaFromDeviceReport(update);
       _syncMowerShutdownOnline();
+      if (update.changedDps.contains(MowerDp.shutdownReport)) {
+        unawaited(_noteMowerShutdownReport(device, update.reportedDps));
+      }
+      _confirmOtaFromDeviceReport(update);
       notifyListeners();
       return;
     }

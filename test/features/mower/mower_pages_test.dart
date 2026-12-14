@@ -1385,6 +1385,45 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('DP113 实时报关机优先于旧缓存和休眠，离线后不再显示休眠', (tester) async {
+    final repository = await _pumpMowerHome(tester, <int, Object?>{
+      MowerDp.status: 'sleep',
+      MowerDp.shutdownReport: false,
+    });
+    String? chip() =>
+        tester.widget<Text>(find.byKey(const Key('mower-status-chip'))).data;
+    expect(chip(), '休眠');
+
+    void report(bool flag) {
+      repository.pushDeviceUpdate(
+        DeviceUpdate.changed(
+          _mower(),
+          changedDps: {MowerDp.shutdownReport},
+          reportedDps: {MowerDp.shutdownReport: flag},
+        ),
+      );
+    }
+
+    report(true);
+    await tester.pumpAndSettle();
+    expect(chip(), '已关机');
+    expect(MowerDevice.instance.commandsEnabled, isFalse);
+
+    repository.rawDpsByDevice[_mowerId]![MowerDp.shutdownReport] = true;
+    report(false);
+    await tester.pumpAndSettle();
+    expect(chip(), '休眠');
+
+    report(true);
+    await tester.pumpAndSettle();
+    repository.pushDeviceUpdate(
+      DeviceUpdate.changed(_mower().copyWith(online: false)),
+    );
+    await tester.pumpAndSettle();
+    expect(chip(), '离线');
+    MowerDevice.instance.resetForTest();
+  });
+
   testWidgets('首页状态胶囊：离线优先显示「离线」，在线按 DP（DP113 已关机 / DP5 工作状态）', (tester) async {
     final repository = await _pumpMowerHome(tester, <int, Object?>{
       MowerDp.status: 'mowing',

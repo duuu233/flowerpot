@@ -76,6 +76,22 @@ final class OtaSession {
   }
 }
 
+/// 与 Android 列表一致，只认 Wi-Fi / 局域网。SDK 总在线还包含蓝牙。
+enum DeviceNetworkStatus {
+  // ThingSmartDeviceOnlineTypeWifi / Lan，分别是 SDK 的第 0、1 位。
+  static let lanMask: UInt = 1 << 1
+  private static let networkMask: UInt = (1 << 0) | lanMask
+
+  static func online(
+    aggregate: Bool, type: UInt, cloud: Bool, lan: Bool, ble: @autoclosure () -> Bool?
+  ) -> Bool {
+    guard aggregate else { return false }
+    if type != 0 { return (type & networkMask) != 0 }
+    // 部分模型只给总在线和分通道字段。双模设备仅在 SDK 确认未连蓝牙时用总在线补判。
+    return cloud || lan || ble() == false
+  }
+}
+
 final class FlowerpotTuyaBridge: NSObject {
   /// Dart's end of the event channel, or nil while nothing is listening.
   fileprivate var eventSink: FlutterEventSink?
@@ -177,10 +193,8 @@ final class FlowerpotTuyaBridge: NSObject {
       var states: [String: Bool] = [:]
       for id in ids {
         watchDevice(id)
-        if let device = watched[id] ?? ThingSmartDevice(deviceId: id),
-          let online = Self.deviceOnline(device.deviceModel)
-        {
-          states[id] = online
+        if let model = currentDeviceModel(id) {
+          states[id] = deviceOnline(model)
         }
       }
       result(states)
@@ -646,22 +660,16 @@ final class FlowerpotTuyaBridge: NSObject {
   /// 设备各通道在不在线，返回结构同 Android（`ble` / `wifi` 两个结论 + 各分量原值）。
   ///
   /// iOS 的取法：`ble` = `ThingSmartBLEManager.deviceStatueWithUUID`（手机和设备的蓝牙连着）；
-  /// `wifi` = 设备模型的云端 / 局域网在线（`isCloudOnline` / `isLocalOnline`，按属性名安全读取）。
-  /// 这一版 SDK 两个属性都读不到时，按涂鸦文档的口径：`isOnline` 为真而蓝牙没连 = Wi-Fi 在线。
+  /// Wi-Fi 使用与列表相同的网络状态，蓝牙通道仍独立显示。
   private func deviceLinkState(_ args: [String: Any], _ result: @escaping FlutterResult) {
     let id = args["deviceId"] as? String ?? ""
-    let model = (watched[id] ?? ThingSmartDevice(deviceId: id))?.deviceModel
-    let uuid = model?.uuid ?? ""
-    let ble = bleLocalOnline(uuid)
-    let cloud = Self.advNumber(model, "isCloudOnline")?.boolValue
-    let lan = Self.advNumber(model, "isLocalOnline")?.boolValue
-    let online = model?.isOnline ?? false
-    let wifi: Bool
-    if cloud != nil || lan != nil {
-      wifi = cloud == true || lan == true
-    } else {
-      wifi = online && ble != true
+    let model = currentDeviceModel(id) ?? ThingSmartDevice(deviceId: id)?.deviceModel
+    let ble = bleLocalOnline(model?.uuid ?? "")
+    let cloud = model?.isCloudOnline
+    let lan = model.map {
+      $0.isLocalOnline || ($0.onlineType.rawValue & DeviceNetworkStatus.lanMask) != 0
     }
+    let wifi = model.map { deviceOnline($0, ble: ble) } ?? false
     result([
       "ble": ble ?? false,
       "wifi": wifi,
@@ -671,7 +679,7 @@ final class FlowerpotTuyaBridge: NSObject {
       "mqtt": cloud.map { $0 as Any } ?? NSNull(),
       "lan": lan.map { $0 as Any } ?? NSNull(),
       "cloud": cloud.map { $0 as Any } ?? NSNull(),
-      "online": online,
+      "online": wifi,
       "bleNodeFirst": NSNull(),
       "hasBle": NSNull(),
       "beanFound": model != nil,
@@ -1231,27 +1239,34 @@ final class FlowerpotTuyaBridge: NSObject {
     ]
   }
 
-  /// 设备在线，与 Android `DeviceBean.getIsOnline`（局域网或云端在线）同一口径（2026-12-02）。
-  ///
-  /// iOS `ThingSmartDeviceModel.isOnline` 按涂鸦文档是 Wi-Fi / 局域网 / 蓝牙任一在线；割草机这种
-  /// Wi-Fi + 蓝牙双模设备，首页连上、断开蓝牙都会让它跟着变，状态在「在线 / 离线」之间来回跳，
-  /// Android 的 getIsOnline 不含蓝牙，没有这个现象。所以取 `isCloudOnline || isLocalOnline`
-  /// （按属性名安全读取）；这一版 SDK 两个属性都读不到时退回 `isOnline`。蓝牙连没连另看
-  /// `deviceLinkState`，只管图标与下发通道。没有设备模型时返回 nil（不知道，不改）。
-  fileprivate static func deviceOnline(_ model: ThingSmartDeviceModel?) -> Bool? {
-    guard let model else { return nil }
-    let cloud = advNumber(model, "isCloudOnline")?.boolValue
-    let lan = advNumber(model, "isLocalOnline")?.boolValue
-    if cloud == nil && lan == nil { return model.isOnline }
-    return cloud == true || lan == true
+  /// 和 Android getDeviceBean(id) 一样，前台轮询按 ID 取当前 SDK 缓存。
+  /// watched 负责接收推送，家庭刷新后不假设它仍持有最新模型。
+  private func currentDeviceModel(
+    _ id: String, fallback: ThingSmartDeviceModel? = nil
+  ) -> ThingSmartDeviceModel? {
+    guard !id.isEmpty else { return nil }
+    if let model = FlowerpotCurrentDeviceModel(id) as? ThingSmartDeviceModel, model.devId == id {
+      return model
+    }
+    return fallback ?? watched[id]?.deviceModel
+  }
+
+  private func deviceOnline(_ model: ThingSmartDeviceModel, ble: Bool? = nil) -> Bool {
+    DeviceNetworkStatus.online(
+      aggregate: model.isOnline, type: model.onlineType.rawValue,
+      cloud: model.isCloudOnline, lan: model.isLocalOnline,
+      ble: ble ?? bleLocalOnline(model.uuid ?? "")
+    )
   }
 
   private func deviceMap(_ device: ThingSmartDeviceModel) -> [String: Any?] {
+    // 整包中的 DP 和名称按原值交付，在线状态与轮询一样从 SDK 当前模型取。
+    let status = currentDeviceModel(device.devId ?? "", fallback: device) ?? device
     return [
       "deviceId": device.devId,
       "productId": device.productId,
       "name": device.name,
-      "online": Self.deviceOnline(device) ?? false,
+      "online": deviceOnline(status),
       "activeTime": device.activeTime,
       "mac": device.uuid,
       // 涂鸦平台上给这个产品配的图（同 Android DeviceBean.getIconUrl），设备列表那一列画的就是它。
@@ -1296,8 +1311,8 @@ extension FlowerpotTuyaBridge: ThingSmartDeviceDelegate {
   func deviceOnlineUpdate(_ device: ThingSmartDevice) {
     let model = device.deviceModel
     guard let id = model.devId else { return }
-    // 只按云端 / 局域网（同 Android）：蓝牙连上、断开也会回调到这里，值不变时 Dart 不改页面。
-    emit(["deviceId": id, "online": FlowerpotTuyaBridge.deviceOnline(model) ?? model.isOnline])
+    // 与 Android onStatusChanged 一样先转发本次事件，不等下一次缓存读取。
+    emit(["deviceId": id, "online": deviceOnline(model)])
   }
 
   /// 设备告警（MQTT 56），对应 Android `registerWarnMessageListener` 的 `onWarnMessageArrived`。

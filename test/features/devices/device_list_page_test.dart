@@ -356,10 +356,14 @@ void main() {
     );
     expect(pill('在线'), findsOneWidget);
 
-    // 关机：设备连发 DP113=true，涂鸦还没判离线
-    repository.rawDpsByDevice['mower-01']![MowerDp.shutdownReport] = true;
+    // 设备已报关机，SDK 模型还保留着上一次开机的 false。
+    repository.rawDpsByDevice['mower-01']![MowerDp.shutdownReport] = false;
     repository.pushDeviceUpdate(
-      DeviceUpdate.changed(mower, changedDps: <int>{MowerDp.shutdownReport}),
+      DeviceUpdate.changed(
+        mower,
+        changedDps: {MowerDp.shutdownReport},
+        reportedDps: {MowerDp.shutdownReport: true},
+      ),
     );
     await tester.pump();
     await tester.pump();
@@ -390,7 +394,8 @@ void main() {
   testWidgets('设备列表读不出来时给错误和重试，而不是「暂无设备」', (tester) async {
     await tester.binding.setSurfaceSize(const Size(375, 812));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final repository = _FlakyDeviceListRepository(_devices);
+    // 与列表初次加载的测试一致：没有产品名时展示设备名，按设备核对重试后的在线状态。
+    final repository = _FlakyDeviceListRepository(_devices)..productName = '';
     final state = FlowerpotState(repository: repository);
     addTearDown(state.dispose);
 
@@ -432,6 +437,8 @@ void main() {
 
     expect(find.byKey(const Key('device-list-error')), findsNothing);
     expect(find.text('YSplanter-01'), findsOneWidget);
+    expect(find.text('在线'), findsNWidgets(2));
+    expect(find.text('离线'), findsOneWidget);
     expect(state.deviceLoadError, isNull);
     state.pauseDeviceWatch();
     expect(tester.takeException(), isNull);
