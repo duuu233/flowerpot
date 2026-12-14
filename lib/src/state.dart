@@ -1564,13 +1564,14 @@ class FlowerpotState extends ChangeNotifier {
     try {
       data = await _repository.deviceProductName(deviceId);
     } catch (error) {
-      if (epoch == _sessionEpoch) {
-        _productNameProbes[deviceId] = <String, Object?>{'error': '$error'};
-      }
+      if (epoch != _sessionEpoch) return null;
+      _productNameProbes[deviceId] = <String, Object?>{'error': '$error'};
       _logInteraction('设备型号 ✗ $deviceId 取不到涂鸦产品名：$error');
       return null;
     }
-    if (epoch == _sessionEpoch) _productNameProbes[deviceId] = data;
+    // 状态释放或账号切换后，迟到的查询不能写缓存，也不能通过联调日志通知页面。
+    if (epoch != _sessionEpoch) return null;
+    _productNameProbes[deviceId] = data;
     final name = '${data['name'] ?? ''}'.trim();
     if (name.isEmpty) {
       _logInteraction(

@@ -1,5 +1,6 @@
 # 本地操作更新记录
 
+- [2026-12-14 修复产品名迟到回调与 OTA 核验弹窗测试](2026-12/2026-12-14-product-name-ota-tests.md)：修复释放后通知和测试时钟混用，原 OTA 测试 102/102 通过，未改 SDK。
 - [2026-12-14 iOS OTA 统一状态回调并过滤重复进度](2026-12/2026-12-14-ios-ota-progress.md)：保留 3 秒查询和阶段变化，移除旧回调，SDK 不变。Flutter 回归与改动前相同，待 iOS 编译与真机验证。
 - [2026-12-11 水位校准保存回执没等到时改为确认设备结果](2026-12/2026-12-11-water-calibration-save-confirm.md)：iPhone 上设备已保存成功、App 没在 10 秒内收到 `calib:step4:ok`，用户重点「完成校准」重发 step4，设备已退出校准回 fail，App 弹「从第 1 步重新开始」；现推送没到时读 SDK 设备模型里的 DP160（与下发前不同才算），保存步再请设备 0x08 重报并多等 10 秒，仍无则页面改「重新确认」（只查不重发 step4、退出不发 step5）；iOS 花盆 `publishDps` 持有设备实例；新增 6 个用例、删去从未模拟回执的旧用例；未编译、未运行测试。
 - [2026-12-09 iOS 查新固件改用 checkFirmwareUpgrade](2026-12/2026-12-09-ios-ota-check-firmware-upgrade.md)：iOS 查新固件原用已废弃的 `getFirmwareUpgradeInfo`（只返回普通固件），按涂鸦文档换成推荐的 `checkFirmwareUpgrade`（普通 + PID 版本固件），与 `startFirmwareUpgrade:` 配套；OTA 日志每条固件加 `upgradeMode`；发起、进度、终态逻辑不变，不能据此认定提速；未编译、未真机。

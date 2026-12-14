@@ -716,13 +716,7 @@ void main() {
     (tester) async {
       var now = DateTime(2026);
       final repository = _Repository();
-      late FlowerpotState state;
-      await tester.runAsync(() async {
-        state = await _state(repository, clock: () => now);
-        await _sdk(repository, percent: 98);
-        await _sdk(repository, status: OtaStatus.failed);
-      });
-      addTearDown(state.dispose);
+      final state = await _startVerifying(tester, repository, () => now);
       await _pumpDialog(tester, state);
       await tester.tap(find.text('关闭窗口'));
       await tester.pump();
@@ -754,13 +748,7 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       var now = DateTime(2026);
       final repository = _Repository();
-      late FlowerpotState state;
-      await tester.runAsync(() async {
-        state = await _state(repository, clock: () => now);
-        await _sdk(repository, percent: 98);
-        await _sdk(repository, status: OtaStatus.failed);
-      });
-      addTearDown(state.dispose);
+      final state = await _startVerifying(tester, repository, () => now);
       await _pumpDialog(tester, state);
       now = now.add(const Duration(minutes: 2, seconds: 59));
       await tester.pump(const Duration(seconds: 1));
@@ -790,13 +778,7 @@ void main() {
       var now = DateTime(2026);
       final repository = _Repository()
         ..firmwareVersionsByDevice[_id] = ['1.0.0'];
-      late FlowerpotState state;
-      await tester.runAsync(() async {
-        state = await _state(repository, clock: () => now);
-        await _sdk(repository, percent: 98);
-        await _sdk(repository, status: OtaStatus.failed);
-      });
-      addTearDown(state.dispose);
+      final state = await _startVerifying(tester, repository, () => now);
       await _pumpDialog(tester, state);
       now = now.add(const Duration(minutes: 3));
       await tester.pump(const Duration(seconds: 1));
@@ -813,6 +795,25 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+}
+
+Future<FlowerpotState> _startVerifying(
+  WidgetTester tester,
+  _Repository repository,
+  DateTime Function() clock,
+) async {
+  late FlowerpotState state;
+  await tester.runAsync(() async {
+    state = await _state(repository, clock: clock, start: false);
+  });
+  addTearDown(state.dispose);
+  // 启动时保存的版本基线 Future 和 3 分钟到点核验要在同一个模拟时钟下执行。
+  await state.upgradeFirmware(_id, _target);
+  await tester.runAsync(() async {
+    await _sdk(repository, percent: 98);
+    await _sdk(repository, status: OtaStatus.failed);
+  });
+  return state;
 }
 
 Future<void> _pumpDialog(WidgetTester tester, FlowerpotState state) async {
