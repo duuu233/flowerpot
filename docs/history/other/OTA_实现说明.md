@@ -1,5 +1,9 @@
 # 固件升级状态监控（花盆 / 割草机）
 
+## 2026-12-14 iOS OTA 统一状态回调并过滤重复进度
+
+iOS 使用 `otaUpdateStatusChanged` 和每 3 秒的 `getFirmwareUpgradingStatus`，移除旧进度、成功和失败回调。按设备和升级会话过滤同阶段重复或回退的进度，保留阶段变化及终态。重接时重置进度并忽略上一会话迟到的查询结果。SDK 版本、Android 和传输流程不变。原始日志保留，去重只作用于发给 Flutter 的进行中事件。下文 12 月 2 日保留旧回调的做法已停用。见[实施与验收](../2026-12/2026-12-14-ios-ota-progress.md)。
+
 ## 2026-12-09 iOS 查新固件改用 checkFirmwareUpgrade
 
 iOS 查新固件（`checkFirmware` 与 `startFirmwareUpgrade` 发起前重查）由已废弃的 `getFirmwareUpgradeInfo`（只返回普通固件）换成文档推荐的 `checkFirmwareUpgrade`（普通固件 + PID 版本固件），与 `startFirmwareUpgrade:` 配套；筛选、预检、接回、发起与状态映射不变。OTA 调试日志的固件列表每条加 `upgradeMode`（0 普通 / 1 PID 版本）。涂鸦 iOS 文档没有控制升级速度、通道或分包的接口或参数；本次替换不能据此认定提速，iOS 比 Android 慢仍按 `[ota-timing]` 与状态日志定位。未编译、未真机。
