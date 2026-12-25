@@ -6,6 +6,7 @@ import '../../../app/flowerpot_app.dart';
 import '../../../design_system/design_system.dart';
 import '../../../routes/app_routes.dart';
 import '../../../shared/user_avatar.dart';
+import '../../../shared/widgets/blocking_progress.dart';
 import '../../../state.dart';
 import '../../../tuya/tuya_models.dart';
 import '../../home/models/home_dashboard_model.dart';
@@ -16,13 +17,27 @@ import 'device_online_guard.dart';
 /// 花盆 DP169 还不是 true 时点设备的提示。
 const String deviceFirstCalibrationPendingMessage = '请先在设备上完成使用教程与水位校准';
 
-class DeviceListPage extends StatelessWidget {
+class DeviceListPage extends StatefulWidget {
   const DeviceListPage({super.key, this.devices, this.onOpenProfile});
 
   final List<SmartPlanterDevice>? devices;
 
   /// Lets the shell switch to the profile tab instead of stacking a route.
   final VoidCallback? onOpenProfile;
+
+  @override
+  State<DeviceListPage> createState() => _DeviceListPageState();
+}
+
+class _DeviceListPageState extends State<DeviceListPage> {
+  /// 当前左滑开的那一行的设备 ID，没有就是 null。
+  final ValueNotifier<String?> _openRow = ValueNotifier<String?>(null);
+
+  @override
+  void dispose() {
+    _openRow.dispose();
+    super.dispose();
+  }
 
   /// 打开设备页。
   ///
@@ -78,6 +93,48 @@ class DeviceListPage extends StatelessWidget {
     );
   }
 
+  /// 左滑「移出设备」：二次确认后解绑，在线、离线都能移出，花盆和割草机同一套。
+  ///
+  /// 走的是设置页「移除设备」那条路（`removeDevice`，不发 DP141）：设备在线会立即收到
+  /// 通知、清除配网信息并进入待配网；离线则等下次上线再执行，由涂鸦完成，App 不用补发。
+  Future<void> _removeDevice(
+    FlowerpotState state,
+    SmartPlanterDevice device,
+  ) async {
+    if (ModalRoute.of(context)?.isCurrent == false) return;
+    final name = state.deviceDisplayName(device);
+    final confirmed = await showAppConfirmDialog(
+      context,
+      title: '移出设备',
+      message: device.online
+          ? '移出后“$name”将清除配网信息并进入待配网状态，需要重新配网才能使用，确定继续吗？'
+          : '“$name”当前离线，移出后会在下次上线时清除配网信息，需要重新配网才能使用，确定继续吗？',
+      confirmLabel: '移出设备',
+      destructive: true,
+    );
+    if (!mounted) return;
+    _openRow.value = null;
+    if (!confirmed) return;
+    // 确认框开着时设备可能已被别的手机解绑，那一行已经没了，不再重复解绑。
+    if (state.deviceById(device.id) == null) {
+      showAppMessage(context, '设备已移出', tone: AppMessageTone.success);
+      return;
+    }
+    // 不可逆，点一次就够。
+    final result = await withBlockingProgress(
+      context,
+      () => state.removeDevice(device.id, resetFactory: false),
+    );
+    // 移出最后一台后首页换成「添加设备」，本页已经不在了。
+    if (!mounted || result == null) return;
+    showAppMessage(
+      context,
+      // 有 code 说明还有要交代的（例如后台记录清理待重试），照原文提示。
+      result.success && result.code == null ? '设备已移出' : result.message,
+      tone: result.success ? AppMessageTone.success : AppMessageTone.error,
+    );
+  }
+
   /// 重新拉设备列表。失败原因用统一的提示条说出来——以前 `onRefresh` 直接把
   /// 异常抛回 `RefreshIndicator`，只进日志，用户下拉半天看不到任何反馈。
   Future<void> _reload(BuildContext context, FlowerpotState state) async {
@@ -92,7 +149,7 @@ class DeviceListPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = FlowerpotScope.of(context);
-    final items = devices ?? state.devices;
+    final items = widget.devices ?? state.devices;
     return AppPageScaffold(
       appBar: AppPageHeader(
         title: '设备列表',
@@ -103,7 +160,7 @@ class DeviceListPage extends StatelessWidget {
         leading: _ProfileEntryButton(
           avatarImage: resolveUserAvatar(state.user?.avatarUrl),
           onPressed:
-              onOpenProfile ??
+              widget.onOpenProfile ??
               () => Navigator.pushNamed(context, AppRoutes.mine),
         ),
         actions: <Widget>[
@@ -131,26 +188,41 @@ class DeviceListPage extends StatelessWidget {
                 )
               : items.isEmpty
               ? _EmptyDeviceList(diagnostics: state.sessionDiagnostics)
-              : ListView.separated(
-                  key: const Key('device-list-view'),
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  padding: const EdgeInsets.fromLTRB(
-                    AppSpacing.pageMargin,
-                    25,
-                    AppSpacing.pageMargin,
-                    24,
-                  ),
-                  itemCount: items.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 12),
-                  itemBuilder: (context, index) {
-                    final device = items[index];
-                    return _DeviceListCard(
-                      key: Key('device-list-item-${device.id}'),
-                      device: device,
-                      shutdown: state.isMowerShutdown(device.id),
-                      onTap: () => _openDevice(context, state, device),
-                    );
+              : NotificationListener<ScrollStartNotification>(
+                  // 上下滚动时收回左滑开的那一行。
+                  onNotification: (_) {
+                    _openRow.value = null;
+                    return false;
                   },
+                  child: ListView.separated(
+                    key: const Key('device-list-view'),
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpacing.pageMargin,
+                      25,
+                      AppSpacing.pageMargin,
+                      24,
+                    ),
+                    itemCount: items.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 12),
+                    itemBuilder: (context, index) {
+                      final device = items[index];
+                      return AppSwipeAction(
+                        key: ValueKey<String>('device-list-swipe-${device.id}'),
+                        rowId: device.id,
+                        openRow: _openRow,
+                        actionLabel: '移出设备',
+                        actionKey: Key('device-list-remove-${device.id}'),
+                        onAction: () => _removeDevice(state, device),
+                        child: _DeviceListCard(
+                          key: Key('device-list-item-${device.id}'),
+                          device: device,
+                          shutdown: state.isMowerShutdown(device.id),
+                          onTap: () => _openDevice(context, state, device),
+                        ),
+                      );
+                    },
+                  ),
                 ),
         ),
       ),

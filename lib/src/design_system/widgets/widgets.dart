@@ -41,6 +41,7 @@ export 'layout/app_bottom_action_bar.dart';
 export 'layout/app_dashed_border.dart';
 export 'layout/app_page_scaffold.dart';
 export 'layout/app_section.dart';
+export 'layout/app_swipe_action.dart';
 export 'layout/responsive_content.dart';
 export 'navigation/app_back_button.dart';
 export 'navigation/app_bottom_navigation.dart';

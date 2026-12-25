@@ -4947,7 +4947,10 @@ class FlowerpotState extends ChangeNotifier {
     _backendAnimations.remove(id);
     _plantOverrides.remove(id);
     _settingsOverrides.remove(id);
-    _selectedDeviceId = _devices.firstOrNull?.id;
+    // 设备列表可以移出任意一台，移出的不是当前选中的就不动选中项。
+    if (_devices.every((device) => device.id != _selectedDeviceId)) {
+      _selectedDeviceId = _devices.firstOrNull?.id;
+    }
     if (backendCleanupError != null) {
       return ActionResult(
         true,
@@ -6197,6 +6200,8 @@ class FlowerpotState extends ChangeNotifier {
     // 清单查询期间到达的推送已由仓库逐个DP叠进新清单；这里只需要保护清单返回
     // **之后**（查家庭期间）才到的推送，所以基准取清单返回那一刻的设备。
     var listed = <String, SmartPlanterDevice>{};
+    // 刷新开始时已有的设备：刷新期间被移出的，不能被这份旧清单带回来。
+    final before = {for (final device in _devices) device.id};
     try {
       var devices = await _repository.getDevices();
       if (epoch != _sessionEpoch) return;
@@ -6222,6 +6227,11 @@ class FlowerpotState extends ChangeNotifier {
       // 设备清单以涂鸦为准。登录后不再顺带拉 getUserInfo / getUserProductList /
       // getUserProductPlantList——主流程只允许 getProductPlantList 一个后端调用。
       final latest = {for (final device in _devices) device.id: device};
+      devices = [
+        for (final device in devices)
+          if (!before.contains(device.id) || latest.containsKey(device.id))
+            device,
+      ];
       _devices = devices.map((device) {
         final current = latest[device.id];
         if (current != null && !identical(current, listed[device.id])) {

@@ -1,5 +1,7 @@
 # AI 项目上下文
 
+设备列表左滑移出设备（2026-12-25）：每行左滑露出「移出设备」（`AppSwipeAction`，同时只滑开一行，滚动即收回），点击后二次确认，走 `FlowerpotState.removeDevice(resetFactory: false)`，与设置页「移除设备」同一条路，花盆和割草机、在线和离线都可用。在线设备收到通知后清除配网信息进入待配网、离线的上线后执行，由涂鸦完成，App 不补发。解绑事件沿用两端已有监听（Android `IDevListener.onRemoved`，iOS `deviceRemoved` 与 `home:didRemoveDeivice:`）→ `DeviceUpdate.removed` → 列表刷新。未运行测试、未真机，见[实施记录](docs/history/2026-12/2026-12-25-device-list-swipe-remove.md)。
+
 2026-12-14 更新。花盆与割草机共用的升级流程已分开处理升级消息和设备上报。后台同时查同一台设备只问一次，手动检查仍现查。升级期间 Wi-Fi 可用的割草机暂停额外的蓝牙自动重连。前台进度页在安装和结果核验时每秒读取手机里已有的版本，确认装好后同页不重复查新。保留真实进度、原有升级条件、超时和涂鸦 SDK 版本。详见[验证记录](docs/history/2026-12/2026-12-14-ota-app-wait.md)。
 
 iOS 设备在线状态与割草机关机上报（2026-12-14）：iOS 清单、快照、前台每 3 秒查询按 ID 读取 SDK 当前模型，在线回调即时使用事件模型。SDK 总离线优先，在线时按 Wi-Fi / LAN 通道判断，纯蓝牙不计。割草机优先采用实时 DP113，离线显示「离线」，在线且已关机显示「已关机」，其余按 DP5 显示工作状态。具体规则及验收见[实施记录](docs/history/2026-12/2026-12-14-ios-device-online.md)。

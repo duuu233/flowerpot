@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../../support/plant_catalog.dart';
 import '../../support/mock_tuya_repository.dart';
 import 'package:flowerpot/src/app/flowerpot_app.dart';
@@ -443,6 +445,155 @@ void main() {
     state.pauseDeviceWatch();
     expect(tester.takeException(), isNull);
   });
+
+  group('左滑移出设备', () {
+    Finder row(String id) => find.byKey(Key('device-list-item-$id'));
+    Finder action(String id) => find.byKey(Key('device-list-remove-$id'));
+
+    Future<void> swipeOpen(WidgetTester tester, String id) async {
+      await tester.drag(row(id), const Offset(-160, 0));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('左滑只露出按钮；点行收回，不进设备页', (tester) async {
+      Object? deviceArguments;
+      final repository = _DeviceListRepository(_devices);
+      await _pumpDeviceList(
+        tester,
+        const Size(375, 812),
+        withRoutes: true,
+        repository: repository,
+        onDeviceArguments: (value) => deviceArguments = value,
+      );
+      expect(action('device-01'), findsNothing);
+
+      await swipeOpen(tester, 'device-01');
+      expect(action('device-01'), findsOneWidget);
+      expect(find.text('移出设备'), findsOneWidget);
+      expect(repository.removed, isEmpty);
+
+      await tester.tapAt(tester.getCenter(row('device-01')));
+      await tester.pumpAndSettle();
+      expect(action('device-01'), findsNothing);
+      expect(deviceArguments, isNull);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('同一时间只滑开一行，滑得不够会弹回', (tester) async {
+      await _pumpDeviceList(tester, const Size(375, 812));
+
+      await swipeOpen(tester, 'device-01');
+      await swipeOpen(tester, 'device-02');
+      expect(action('device-01'), findsNothing);
+      expect(action('device-02'), findsOneWidget);
+
+      await tester.drag(row('device-03'), const Offset(-40, 0));
+      await tester.pumpAndSettle();
+      expect(action('device-02'), findsNothing);
+      expect(action('device-03'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('二次确认点取消不解绑；确认后解绑并从列表消失', (tester) async {
+      final repository = _DeviceListRepository(_devices);
+      final state = await _pumpDeviceList(
+        tester,
+        const Size(375, 812),
+        repository: repository,
+      );
+      state.selectDevice('device-02');
+
+      await swipeOpen(tester, 'device-01');
+      await tester.tap(action('device-01'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('进入待配网状态'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('app-dialog-cancel')));
+      await tester.pumpAndSettle();
+      expect(repository.removed, isEmpty);
+      expect(row('device-01'), findsOneWidget);
+      expect(action('device-01'), findsNothing);
+
+      await swipeOpen(tester, 'device-01');
+      await tester.tap(action('device-01'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('app-dialog-confirm')));
+      await tester.pumpAndSettle();
+      // 走「移除设备」，不是会清数据的 resetFactory。
+      expect(repository.removed, <String>['device-01:false']);
+      expect(row('device-01'), findsNothing);
+      expect(row('device-02'), findsOneWidget);
+      expect(find.text('设备已移出'), findsOneWidget);
+      expect(state.selectedDevice?.id, 'device-02', reason: '移出别的设备不动选中项');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('离线设备也能移出，提示上线后执行', (tester) async {
+      final repository = _DeviceListRepository(_devices);
+      await _pumpDeviceList(
+        tester,
+        const Size(375, 812),
+        repository: repository,
+      );
+
+      await swipeOpen(tester, 'device-03');
+      await tester.tap(action('device-03'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('下次上线时清除配网信息'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('app-dialog-confirm')));
+      await tester.pumpAndSettle();
+      expect(repository.removed, <String>['device-03:false']);
+      expect(row('device-03'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('收到 onDeviceRemoved：列表立即刷新；确认框开着也不重复解绑', (tester) async {
+      final repository = _DeviceListRepository(_devices);
+      final state = await _pumpDeviceList(
+        tester,
+        const Size(375, 812),
+        repository: repository,
+      );
+      await state.initialize();
+      state.pauseDeviceWatch();
+      await tester.pump();
+
+      repository.pushDeviceUpdate(const DeviceUpdate.removed('device-02'));
+      await tester.pumpAndSettle();
+      expect(row('device-02'), findsNothing);
+
+      await swipeOpen(tester, 'device-01');
+      await tester.tap(action('device-01'));
+      await tester.pumpAndSettle();
+      repository.pushDeviceUpdate(const DeviceUpdate.removed('device-01'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('app-dialog-confirm')));
+      await tester.pumpAndSettle();
+      expect(repository.removed, isEmpty);
+      expect(row('device-01'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('刷新还没返回时移出设备，旧清单不会把它带回来', (tester) async {
+      final repository = _DeviceListRepository(_devices);
+      final state = await _pumpDeviceList(
+        tester,
+        const Size(375, 812),
+        repository: repository,
+      );
+      final pending = Completer<List<SmartPlanterDevice>>();
+      repository.pending = pending;
+      final refresh = state.refreshDevices();
+      await state.removeDevice('device-01', resetFactory: false);
+      pending.complete(_devices);
+      await refresh;
+      state.pauseDeviceWatch();
+      await tester.pumpAndSettle();
+
+      expect(row('device-01'), findsNothing);
+      expect(row('device-02'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }
 
 Future<FlowerpotState> _pumpDeviceList(
@@ -585,8 +736,23 @@ class _DeviceListRepository extends MockTuyaRepository {
   /// 按设备 ID 回的涂鸦产品名；没列出的设备回空（模拟查不到，列表退回涂鸦设备名）。
   final Map<String, String> productNames = <String, String>{};
 
+  /// 解绑记录：`设备ID:是否resetFactory`。
+  final List<String> removed = <String>[];
+
+  /// 不为空时清单查询等它完成，模拟慢网络。
+  Completer<List<SmartPlanterDevice>>? pending;
+
   @override
-  Future<List<SmartPlanterDevice>> getDevices() async => items;
+  Future<List<SmartPlanterDevice>> getDevices() async =>
+      await pending?.future ?? items;
+
+  @override
+  Future<void> removeDevice(
+    String deviceId, {
+    required bool resetFactory,
+  }) async {
+    removed.add('$deviceId:$resetFactory');
+  }
 
   @override
   Future<Map<String, Object?>> deviceProductName(String deviceId) async =>
