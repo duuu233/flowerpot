@@ -20,3 +20,4 @@
 - `test/features/devices/device_list_page_test.dart` 新增 6 项：左滑与收回、单行展开、取消与确认、离线移出、收到移除事件、刷新中移出。
 - 本机没有 Flutter，**未运行 analyze / test，未编译、未真机**，只核对了括号配平和引用。
 - 待真机：在线设备移出后是否进入待配网；离线设备移出后再上电是否进入待配网；两台手机登录同一账号，一台移出后另一台列表是否自动消失。
+- 首次安卓打包报 `CustomSemanticsAction` 未定义：漏了 `package:flutter/semantics.dart` 导入，已补。
