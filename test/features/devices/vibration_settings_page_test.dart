@@ -5,6 +5,7 @@ import 'package:flowerpot/src/design_system/design_system.dart';
 import 'package:flowerpot/src/features/devices/presentation/device_settings_page.dart';
 import 'package:flowerpot/src/features/devices/presentation/vibration_settings_page.dart';
 import 'package:flowerpot/src/features/devices/presentation/widgets/vibration_settings_card.dart';
+import 'package:flowerpot/src/routes/app_routes.dart';
 import 'package:flowerpot/src/state.dart';
 import 'package:flowerpot/src/tuya/tuya_models.dart';
 import 'package:flutter/material.dart';
@@ -59,17 +60,19 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('the two touch vibration DPs have their own switches', (
-    tester,
-  ) async {
+  testWidgets('触摸按键震动可单独开关，触摸植物震动不显示', (tester) async {
+    // 2026-12-30 产品要求先隐藏触摸植物震动，见 plantTouchVibrationVisible。
     final result = await _pumpVibrationSettings(tester, const Size(375, 812));
     final keySwitch = find.byKey(const Key('touch-key-vibration-switch'));
-    final plantSwitch = find.byKey(const Key('touch-plant-vibration-switch'));
-    await tester.ensureVisible(plantSwitch);
+    await tester.ensureVisible(keySwitch);
     await tester.pump();
 
     expect(find.text('触摸按键震动'), findsOneWidget);
-    expect(find.text('触摸植物震动'), findsOneWidget);
+    expect(find.text('触摸植物震动'), findsNothing);
+    expect(
+      find.byKey(const Key('touch-plant-vibration-switch')),
+      findsNothing,
+    );
     expect(tester.widget<Switch>(keySwitch).value, isTrue);
 
     await tester.tap(keySwitch);
@@ -78,15 +81,6 @@ void main() {
     expect(result.repository.lastDps, <int, Object>{123: false});
     expect(
       result.state.deviceById('device-01')?.settings.touchKeyVibration,
-      isFalse,
-    );
-
-    await tester.tap(plantSwitch);
-    await tester.pumpAndSettle();
-
-    expect(result.repository.lastDps, <int, Object>{124: false});
-    expect(
-      result.state.deviceById('device-01')?.settings.touchPlantVibration,
       isFalse,
     );
     expect(tester.takeException(), isNull);
@@ -113,13 +107,16 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('设备设置页不显示震动设置入口', (tester) async {
-    // 2026-12-30 产品要求先隐藏，见 vibrationSettingsEntryEnabled。
+  testWidgets('device settings vibration item opens the full vibration page', (
+    tester,
+  ) async {
     await tester.binding.setSurfaceSize(const Size(375, 812));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final state = FlowerpotState(repository: _VibrationSettingsRepository());
+    final repository = _VibrationSettingsRepository();
+    final state = FlowerpotState(repository: repository);
     addTearDown(state.dispose);
     await state.refreshDevices();
+    Object? routeArguments;
 
     await tester.pumpWidget(
       FlowerpotScope(
@@ -127,14 +124,28 @@ void main() {
         child: MaterialApp(
           theme: buildAppTheme(),
           home: const DeviceSettingsPage(deviceId: 'device-01'),
+          onGenerateRoute: (settings) {
+            if (settings.name == AppRoutes.vibrationSettings) {
+              routeArguments = settings.arguments;
+              return MaterialPageRoute<void>(
+                builder: (_) => const Scaffold(
+                  body: Center(child: Text('vibration-settings-target')),
+                ),
+              );
+            }
+            return null;
+          },
         ),
       ),
     );
     await tester.pump();
+    final item = find.text('震动设置');
+    await tester.ensureVisible(item);
+    await tester.tap(item);
+    await tester.pumpAndSettle();
 
-    expect(find.text('触觉感知'), findsOneWidget);
-    expect(find.text('行为'), findsOneWidget);
-    expect(find.text('震动设置'), findsNothing);
+    expect(find.text('vibration-settings-target'), findsOneWidget);
+    expect(routeArguments, 'device-01');
     expect(tester.takeException(), isNull);
   });
 }

@@ -1,7 +1,5 @@
 # 震动设置 Flutter 实现说明
 
-> 2026-12-30 起按产品要求隐藏：设备设置页不显示「震动设置」，用户没有其它途径进入本页。页面、路由和功能点读写保留，把 `device_settings_page_model.dart` 的 `vibrationSettingsEntryEnabled` 改为 `true` 即恢复。
-
 本页面遵循 `docs/UI/FLUTTER_UI_IMPLEMENTATION_STANDARD.md`，对应 Figma“震动设置”画板与 `docs/UI/震动设置.png`。
 
 ## Page
@@ -16,7 +14,7 @@
 | Widget | 文件 | 职责 |
 | --- | --- | --- |
 | `VibrationSettingsCard` | `presentation/widgets/vibration_settings_card.dart` | 组合震动设置页面的标题、状态、说明和开关参数 |
-| `VibrationSceneSwitchesCard` | `presentation/widgets/vibration_scene_switches_card.dart` | 主卡下方的两个场景开关：触摸按键震动、触摸植物震动 |
+| `VibrationSceneSwitchesCard` | `presentation/widgets/vibration_scene_switches_card.dart` | 主卡下方的场景开关：触摸按键震动；触摸植物震动 2026-12-30 起隐藏 |
 | `DeviceToggleSettingsCard` | `presentation/widgets/device_toggle_settings_card.dart` | 显示与震动设置页面共用的半透明单开关卡片布局 |
 | `DeviceSettingOrbitIllustration` | `presentation/widgets/setting_orbit_illustration.dart` | 显示、听觉和震动页面共用的同心光晕插画，通过枚举绘制对应图标 |
 
@@ -38,6 +36,7 @@
 - 设备设置页的“震动设置”行进入本页，不再打开旧控制 Bottom Sheet。
 - 启动震动开关调用 `vibration` 功能点（DP 122）；更新期间禁用开关，失败时使用统一错误提示。
 - 主卡下方是「触摸按键震动」（`touch_vib_switch`，DP 123）与「触摸植物震动」（`touch_plant_vib_switch`，DP 124）。功能点表把两者列为独立可写点，因此它们不随主开关联动置灰——固件是否把主开关当作总闸待确认。
+- 「触摸植物震动」2026-12-30 起按产品要求隐藏，DP 124 读写保留；把 `vibration_scene_switches_card.dart` 的 `plantTouchVibrationVisible` 改为 `true` 即恢复。
 - 这两项不在 Figma 画板里，所以放在**独立的第二张卡**，主卡的画板尺寸（335×339）保持不变。
 - 找不到设备时复用 `AppErrorView`。
 

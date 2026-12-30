@@ -43,7 +43,7 @@
 - 更多 → 设备名称、植物、固件和设备 ID。
 - 选择植物 → 植物选择页面。
 - 显示 → 独立的 `DisplaySettingsPage`。
-- 显示、听觉感知、触觉感知、行为 → 对应完整设置页面（震动设置 2026-12-30 起隐藏，见 `VIBRATION_SETTINGS_IMPLEMENTATION.md`）。
+- 显示、听觉感知、触觉感知、震动设置、行为 → 对应完整设置页面。
 - 其他设置 → 已有完整页面。
 - 七个功能入口统一由 `DeviceSettingsMenuKind` 到 `AppRoutes` 的映射导航，不再保留重复的控制 Bottom Sheet。
 - 控制项继续调用现有 `FlowerpotState.updateSetting`、维护和配网能力。

@@ -2,6 +2,11 @@ import 'package:flutter/material.dart';
 
 import '../../../../design_system/design_system.dart';
 
+/// 「触摸植物震动」（DP 124）的显示开关。
+///
+/// 2026-12-30 产品要求先隐藏这一行；DP 124 的读写都留着，翻成 true 就恢复。
+const bool plantTouchVibrationVisible = false;
+
 /// `touch_vib_switch` (123) and `touch_plant_vib_switch` (124).
 ///
 /// The device splits haptics into the key press and the plant touch, and both
@@ -44,15 +49,17 @@ class VibrationSceneSwitchesCard extends StatelessWidget {
             updating: updatingKeyVibration,
             onChanged: onKeyVibrationChanged,
           ),
-          const Divider(height: 1, indent: 22, endIndent: 22),
-          _VibrationSceneRow(
-            title: '触摸植物震动',
-            description: '触碰植物时给出震动反馈。',
-            value: plantVibration,
-            switchKey: const Key('touch-plant-vibration-switch'),
-            updating: updatingPlantVibration,
-            onChanged: onPlantVibrationChanged,
-          ),
+          if (plantTouchVibrationVisible) ...<Widget>[
+            const Divider(height: 1, indent: 22, endIndent: 22),
+            _VibrationSceneRow(
+              title: '触摸植物震动',
+              description: '触碰植物时给出震动反馈。',
+              value: plantVibration,
+              switchKey: const Key('touch-plant-vibration-switch'),
+              updating: updatingPlantVibration,
+              onChanged: onPlantVibrationChanged,
+            ),
+          ],
         ],
       ),
     );
