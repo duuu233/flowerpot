@@ -1,5 +1,11 @@
 import '../../../tuya/tuya_models.dart';
 
+/// 「震动设置」入口的开关。
+///
+/// 2026-12-30 产品要求先隐藏。这一行是震动设置页唯一的入口，关掉后用户进不去整个
+/// 模块；页面、路由和 DP 122 / 123 / 124 的读写都留着，翻成 true 就恢复。
+const bool vibrationSettingsEntryEnabled = false;
+
 enum DeviceSettingsMenuKind {
   plant,
   plantDetection,
@@ -92,11 +98,12 @@ class DeviceSettingsPageModel {
           label: '触觉感知',
           value: settings.touchInteraction ? '已启用' : '已禁用',
         ),
-        DeviceSettingsMenuItem(
-          kind: DeviceSettingsMenuKind.vibration,
-          label: '震动设置',
-          value: settings.vibration ? '已启用' : '已禁用',
-        ),
+        if (vibrationSettingsEntryEnabled)
+          DeviceSettingsMenuItem(
+            kind: DeviceSettingsMenuKind.vibration,
+            label: '震动设置',
+            value: settings.vibration ? '已启用' : '已禁用',
+          ),
         // The design leaves these rows with a chevron and no value.
         const DeviceSettingsMenuItem(
           kind: DeviceSettingsMenuKind.behavior,

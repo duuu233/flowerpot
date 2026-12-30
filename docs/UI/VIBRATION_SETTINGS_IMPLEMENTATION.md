@@ -1,5 +1,7 @@
 # 震动设置 Flutter 实现说明
 
+> 2026-12-30 起按产品要求隐藏：设备设置页不显示「震动设置」，用户没有其它途径进入本页。页面、路由和功能点读写保留，把 `device_settings_page_model.dart` 的 `vibrationSettingsEntryEnabled` 改为 `true` 即恢复。
+
 本页面遵循 `docs/UI/FLUTTER_UI_IMPLEMENTATION_STANDARD.md`，对应 Figma“震动设置”画板与 `docs/UI/震动设置.png`。
 
 ## Page

@@ -5,7 +5,6 @@ import 'package:flowerpot/src/design_system/design_system.dart';
 import 'package:flowerpot/src/features/devices/presentation/device_settings_page.dart';
 import 'package:flowerpot/src/features/devices/presentation/vibration_settings_page.dart';
 import 'package:flowerpot/src/features/devices/presentation/widgets/vibration_settings_card.dart';
-import 'package:flowerpot/src/routes/app_routes.dart';
 import 'package:flowerpot/src/state.dart';
 import 'package:flowerpot/src/tuya/tuya_models.dart';
 import 'package:flutter/material.dart';
@@ -114,16 +113,13 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('device settings vibration item opens the full vibration page', (
-    tester,
-  ) async {
+  testWidgets('设备设置页不显示震动设置入口', (tester) async {
+    // 2026-12-30 产品要求先隐藏，见 vibrationSettingsEntryEnabled。
     await tester.binding.setSurfaceSize(const Size(375, 812));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final repository = _VibrationSettingsRepository();
-    final state = FlowerpotState(repository: repository);
+    final state = FlowerpotState(repository: _VibrationSettingsRepository());
     addTearDown(state.dispose);
     await state.refreshDevices();
-    Object? routeArguments;
 
     await tester.pumpWidget(
       FlowerpotScope(
@@ -131,28 +127,14 @@ void main() {
         child: MaterialApp(
           theme: buildAppTheme(),
           home: const DeviceSettingsPage(deviceId: 'device-01'),
-          onGenerateRoute: (settings) {
-            if (settings.name == AppRoutes.vibrationSettings) {
-              routeArguments = settings.arguments;
-              return MaterialPageRoute<void>(
-                builder: (_) => const Scaffold(
-                  body: Center(child: Text('vibration-settings-target')),
-                ),
-              );
-            }
-            return null;
-          },
         ),
       ),
     );
     await tester.pump();
-    final item = find.text('震动设置');
-    await tester.ensureVisible(item);
-    await tester.tap(item);
-    await tester.pumpAndSettle();
 
-    expect(find.text('vibration-settings-target'), findsOneWidget);
-    expect(routeArguments, 'device-01');
+    expect(find.text('触觉感知'), findsOneWidget);
+    expect(find.text('行为'), findsOneWidget);
+    expect(find.text('震动设置'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

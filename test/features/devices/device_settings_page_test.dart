@@ -142,11 +142,6 @@ Future<void> _pumpSettings(
         value: '已开启',
       ),
       const DeviceSettingsMenuItem(
-        kind: DeviceSettingsMenuKind.vibration,
-        label: '震动设置',
-        value: '已禁用',
-      ),
-      const DeviceSettingsMenuItem(
         kind: DeviceSettingsMenuKind.behavior,
         label: '行为',
       ),

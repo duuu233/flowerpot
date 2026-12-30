@@ -1,5 +1,7 @@
 # AI 项目上下文
 
+震动设置隐藏（2026-12-30）：设备设置页不再显示「震动设置」（页面唯一入口），开关为 `device_settings_page_model.dart` 的 `vibrationSettingsEntryEnabled`；页面、路由和 DP122 / 123 / 124 读写保留。App 不下发关闭震动，设备保持原有状态。未运行测试、未真机。
+
 设备列表左滑移出设备（2026-12-25）：每行左滑露出「移出设备」（`AppSwipeAction`，同时只滑开一行，滚动即收回），点击后二次确认，走 `FlowerpotState.removeDevice(resetFactory: false)`，与设置页「移除设备」同一条路，花盆和割草机、在线和离线都可用。在线设备收到通知后清除配网信息进入待配网、离线的上线后执行，由涂鸦完成，App 不补发。解绑事件沿用两端已有监听（Android `IDevListener.onRemoved`，iOS `deviceRemoved` 与 `home:didRemoveDeivice:`）→ `DeviceUpdate.removed` → 列表刷新。未运行测试、未真机，见[实施记录](docs/history/2026-12/2026-12-25-device-list-swipe-remove.md)。
 
 2026-12-14 更新。花盆与割草机共用的升级流程已分开处理升级消息和设备上报。后台同时查同一台设备只问一次，手动检查仍现查。升级期间 Wi-Fi 可用的割草机暂停额外的蓝牙自动重连。前台进度页在安装和结果核验时每秒读取手机里已有的版本，确认装好后同页不重复查新。保留真实进度、原有升级条件、超时和涂鸦 SDK 版本。详见[验证记录](docs/history/2026-12/2026-12-14-ota-app-wait.md)。
