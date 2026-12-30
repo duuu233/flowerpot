@@ -1227,7 +1227,7 @@ class BleDevice {
     if (trimmed.isNotEmpty) return trimmed;
     final tail = mac.replaceAll(':', '');
     if (tail.length >= 4) return '设备 ${tail.substring(tail.length - 4)}';
-    return uuid.isNotEmpty ? '设备 $uuid' : '未命名设备';
+    return uuid.isNotEmpty ? '设备 $uuid' : '设备';
   }
 
   /// 与 [WifiNetwork.signalBars] 同一套档位，页面画格数用。

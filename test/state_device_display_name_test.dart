@@ -66,6 +66,15 @@ void main() {
     expect(state.deviceDisplayName(device), device.name);
   });
 
+  test('产品名和涂鸦设备名都没有：显示「设备」', () async {
+    final repository = MockTuyaRepository(latency: Duration.zero)
+      ..productName = '';
+    final state = await login(repository);
+    final device = state.devices.first.copyWith(name: '');
+
+    expect(state.deviceDisplayName(device), '设备');
+  });
+
   test('本机改过名：显示自定义名，重新登录后仍认得', () async {
     final repository = MockTuyaRepository(latency: Duration.zero)
       ..productName = '花盆test';

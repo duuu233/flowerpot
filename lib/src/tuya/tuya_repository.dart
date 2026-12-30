@@ -1744,7 +1744,8 @@ class MethodChannelTuyaRepository implements TuyaRepository {
     return SmartPlanterDevice(
       id: deviceId,
       productId: productId,
-      name: '${raw['name'] ?? '智能花盆'}',
+      // 涂鸦没返回就留空，不替它编名字（割草机也走这里）；兜底称呼统一在 deviceDisplayName。
+      name: '${raw['name'] ?? ''}',
       iconUrl: '${raw['iconUrl'] ?? ''}',
       online: boolean(raw['online'], false),
       signal: integer(raw['signal'], 0),

@@ -603,6 +603,18 @@ void main() {
     expect(events.map((event) => event.code), ['5005', null]);
   });
 
+  test('涂鸦没返回设备名时留空，不编成「智能花盆」', () async {
+    final raw = _deviceMap()
+      ..['productId'] = 'mz7g3yzaufvoh4ls'
+      ..remove('name');
+    messenger.setMockMethodCallHandler(
+      const MethodChannel(_methodChannel),
+      (call) async => call.method == 'getDevices' ? <Object?>[raw] : null,
+    );
+
+    expect((await repository.getDevices()).single.name, isEmpty);
+  });
+
   group('当前固件版本', () {
     Future<String> firmwareOf(Map<Object?, Object?> raw) async {
       messenger.setMockMethodCallHandler(
